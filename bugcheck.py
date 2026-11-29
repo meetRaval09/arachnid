@@ -398,7 +398,7 @@ RULES = {
     "css-table-tr": ("decision", "a style or selector for table rows that never matches",
                      "browsers always put rows inside a <tbody> (even if you did not write one), so `table > tr` finds "
                      "nothing", "use `table tr` or `table > tbody > tr`"),
-    "html-boolean-false": ("decision", "an on/off attribute set to \"false\" - it is still ON",
+    "html-boolean-false": ("decision", "boolean attribute is present - it stays active",
                            "for disabled, checked, hidden, required ... only whether the attribute is THERE counts; "
                            "disabled=\"false\" still disables", "remove the attribute to switch it off"),
     "html-data-case": ("decision", "a data- attribute with capital letters, read from a script",
