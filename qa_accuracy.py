@@ -122,7 +122,7 @@ PLANTED = [
     ("misspelled character code &nbps;", "web/about.html", {"bugs"}, ["nbps"]),
     ("JavaScript error while the page loads (real browser)", "web/about.js", {"pages"}, ["null"]),
     ("file path whose capital letters differ (404 on Linux servers)", "web/contact.html", {"links"}, ["capital letters"]),
-    ("disabled=\"false\" still disables", "web/contact.html", {"bugs"}, ["still on"]),
+    ("disabled=\"false\" still disables", "web/contact.html", {"bugs"}, ["stays active"]),
     ("garbled characters (wrong encoding)", "web/contact.html", {"bugs"}, ["garbled"]),
     ("SQL injection from a web request", "server/users.py", {"security"}, ["database query"]),
     ("visitor text put into the page as HTML", "web/comments.js", {"security"}, ["html"]),
