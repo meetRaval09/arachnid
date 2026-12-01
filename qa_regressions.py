@@ -736,6 +736,37 @@ def main():
         check("a real 'run run' is still found", any("run run" in k[3] for k in kinds("repeated-word")), str(kinds("repeated-word")))
         check("a real WebGL buffer that is never deleted is still found",
               bool([e for e in got if e.get("kind") == "leak" and "WebGL" in json.dumps(e)]), str(sorted({e.get('kind') for e in got})))
+
+        print("Case: Quarkus CSRF forms (a .submit() somewhere else in the project)")
+        qc = tmp / "quarkus-csrf"
+        (qc / "templates").mkdir(parents=True)
+        (qc / "vendor").mkdir()
+        (qc / "templates" / "form.html").write_text(
+            "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Form</title></head>\n<body>\n"
+            "<form action=\"/service/form\" method=\"post\">\n  <p>Name: <input type=\"text\" name=\"name\"></p>\n"
+            "  <p><input type=\"submit\" name=\"submit\"></p>\n</form>\n</body>\n</html>\n", encoding="utf-8")
+        (qc / "vendor" / "terminal.js").write_text("export function send(f) {\n  f.submit();\n}\n", encoding="utf-8")
+        got = scan(qc)
+        check("a form field named submit is fine when no script on that page calls form.submit()",
+              not kinds("html-form-shadow"), str(kinds("html-form-shadow")))
+
+        print("Case: the same field, but the page really calls form.submit()")
+        qr = tmp / "quarkus-csrf-real"
+        (qr / "js").mkdir(parents=True)
+        (qr / "inline.html").write_text(
+            "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Form</title></head>\n<body>\n"
+            "<form id=\"f\" action=\"/order\" method=\"post\">\n  <input type=\"submit\" name=\"submit\">\n</form>\n"
+            "<script>document.getElementById(\"f\").submit();</script>\n</body>\n</html>\n", encoding="utf-8")
+        (qr / "loaded.html").write_text(
+            "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Form</title>\n"
+            "<script src=\"js/send.js\" defer></script></head>\n<body>\n"
+            "<form id=\"g\" action=\"/order\" method=\"post\">\n  <button name=\"submit\">Send</button>\n</form>\n</body>\n</html>\n",
+            encoding="utf-8")
+        (qr / "js" / "send.js").write_text("document.getElementById(\"g\").submit();\n", encoding="utf-8")
+        got = scan(qr)
+        hit = {(k[1] or "").rsplit("/", 1)[-1] for k in kinds("html-form-shadow")}
+        check("form.submit() in the page's own script is still found", "inline.html" in hit, str(kinds("html-form-shadow")))
+        check("form.submit() in a script file the page loads is still found", "loaded.html" in hit, str(kinds("html-form-shadow")))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("\nREGRESSION TEST: %d passed, %d failed" % (len(OK), len(BAD)))

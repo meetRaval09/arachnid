@@ -398,7 +398,7 @@ RULES = {
     "css-table-tr": ("decision", "a style or selector for table rows that never matches",
                      "browsers always put rows inside a <tbody> (even if you did not write one), so `table > tr` finds "
                      "nothing", "use `table tr` or `table > tbody > tr`"),
-    "html-boolean-false": ("decision", "an on/off attribute set to \"false\" - it is still ON",
+    "html-boolean-false": ("decision", "boolean attribute is present - it stays active",
                            "for disabled, checked, hidden, required ... only whether the attribute is THERE counts; "
                            "disabled=\"false\" still disables", "remove the attribute to switch it off"),
     "html-data-case": ("decision", "a data- attribute with capital letters, read from a script",
@@ -2736,7 +2736,28 @@ def deep_checks(texts, pages, files):
     id_tag = {k: next(iter(v)) for k, v in id_tag.items() if len(v) == 1}
     all_code = {rel: _script_view(rel, t) for rel, t in texts.items()
                 if rel.rsplit(".", 1)[-1].lower() in SCRIPT_EXTS + ("html", "htm") and not TEST_PATH.search(rel)}
-    calls_submit = any(re.search(r"\.(submit|reset)\(\s*\)", c) for c in all_code.values())
+    submit_call = re.compile(r"\.(submit|reset)\(\s*\)")
+
+    def page_calls_submit(rel, text):
+        """Does a script ON THIS PAGE call form.submit() / form.reset()?  Only the page's own scripts and the script
+        files it loads count - a .submit() in some other file of the project (a vendored library, another page)
+        cannot reach this page's form."""
+        if submit_call.search(_script_view(rel, text)):
+            return True
+        base = posixpath.dirname(rel)
+        for sm in re.finditer(r"""<script\b[^>]*?\bsrc\s*=\s*["']?([^"'\s>?#]+)""", text, re.I):
+            src = sm.group(1)
+            if re.match(r"(?i)^(?:[a-z][\w+.-]*:|//)", src) or TEMPLATE_MARK.search(src):
+                continue
+            if src.startswith("/"):
+                tail = src.lstrip("/")
+                hits = [k for k in all_code if k == tail or k.endswith("/" + tail)]
+            else:
+                k = posixpath.normpath(posixpath.join(base, src))
+                hits = [k] if k in all_code else []
+            if any(submit_call.search(all_code[h]) for h in hits):
+                return True
+        return False
     for rel, c in all_code.items():
         if not c.strip():
             continue
@@ -2817,8 +2838,13 @@ def deep_checks(texts, pages, files):
         if TEMPLATE_MARK.search(text) or CONTROL_FLOW.search(text):
             continue
         here_ids = {(dict(a).get("id") or "") for _, a, _, _ in page.tags} | {(dict(a).get("name") or "") for t, a, _, _ in page.tags if t == "a"}
+        calls_submit = None                          # worked out only for pages that have a field named submit / reset
         for tag, attrs, line, in_form in page.tags:
             d = dict(attrs)
+            if in_form and tag in ("input", "button", "select", "textarea") and \
+                    ((d.get("name") or "") in ("submit", "reset") or (d.get("id") or "") in ("submit", "reset")):
+                if calls_submit is None:
+                    calls_submit = page_calls_submit(rel, text)
             if in_form and tag in ("input", "button", "select", "textarea") and calls_submit and \
                     ((d.get("name") or "") in ("submit", "reset") or (d.get("id") or "") in ("submit", "reset")):
                 add(out, rel, line, "html-form-shadow", "%s=\"%s\" inside a form, and a script calls form.%s()" % (
