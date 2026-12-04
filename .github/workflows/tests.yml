@@ -40,6 +40,8 @@ jobs:
         run: |
           npm install --no-save --no-audit --no-fund --prefix "$RUNNER_TEMP/esb" esbuild@0.25.0
           ARACHNID_ESBUILD_DIR="$RUNNER_TEMP/esb" python qa_slim_brutal.py
+      - name: Brutal C test (78 memory, buffer, file and security bugs, clean twin must stay silent)
+        run: python qa_c_brutal.py
       - name: Known security holes (live check against the OSV database)
         run: |
           mkdir -p /tmp/vuln
