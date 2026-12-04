@@ -16,7 +16,7 @@ worst kind: code that runs perfectly, shows no error, and quietly does the WRONG
     document.getElementById("#menu")    finds nothing - the # belongs to CSS selectors, not ids
     width: 100;                         ignored by the browser - 100 what? px? %?
 
-Languages: Python, JavaScript, TypeScript, HTML, CSS, JSON, Markdown.
+Languages: Python, JavaScript, TypeScript, HTML, CSS, JSON, Markdown, C.
 
 Nothing is ever changed.  Every finding is a DECISION for a person (or an IDEA for small polish), because fixing a
 logic mistake changes what the program does - only the owner knows what was meant.  Each rule was chosen so that
