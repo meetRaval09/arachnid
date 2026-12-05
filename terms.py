@@ -393,6 +393,25 @@ def collect_files(root):
     return root, sorted(out)
 
 
+NAME_SPOT = re.compile(r"[/{,]\s*([a-z][a-z0-9-]*)\s*(?=[/},])|([a-z]+)://")
+
+
+def drop_names(hits, text):
+    """'ui' in "sfx/{casino,ui}/" is a folder name and 'https' in "(https / localhost)" a protocol: when the file
+    itself uses the lowercase word as a path part or a protocol, its lowercase uses elsewhere name that thing too."""
+    names = {a or b for a, b in NAME_SPOT.findall(text)}
+    lines = text.split("\n")
+    keep = []
+    for h in hits:
+        if h.kind == "official" and h.repl and h.repl.isupper() and h.surface.islower():
+            line = lines[h.line - 1] if h.line - 1 < len(lines) else ""
+            near = line[max(0, h.start - 3):h.start] + line[h.end:h.end + 3]
+            if h.surface in names or "/" in near:
+                continue
+        keep.append(h)
+    return keep
+
+
 def scan(root, glossary):
     root, files = collect_files(root)
     hits, areas = [], Counter()
@@ -410,20 +429,24 @@ def scan(root, glossary):
                 continue
             areas["documentation files"] += 1
             texts[rel] = text
-            hits += find_hits(rel, "doc", True, "", lines, glossary)
+            hits += drop_names(find_hits(rel, "doc", True, "", lines, glossary), text)
         elif x in PAGE_EXT:
             lines = list(page_lines(text))
             if not textcheck.looks_english([l for _, l, _ in lines]):
                 continue
             areas["web pages (visible text)"] += 1
-            hits += find_hits(rel, "page", False, "text on a web page is part of the product - a changed letter changes the page", lines, glossary)
+            found = drop_names(find_hits(rel, "page", False, "text on a web page is part of the product - a changed letter changes the page", lines, glossary), text)
+            if textcheck.lowercase_style([l for _, l, _ in lines]):
+                # a page written all in lowercase on purpose: 'github' is its style, only a misspelling counts
+                found = [h for h in found if not (h.kind == "official" and h.repl and h.surface.lower() == h.repl.lower())]
+            hits += found
         else:
             lines = list(comment_lines(text, x))
             if not lines:
                 continue
             areas["code files (comments only)"] += 1
             texts[rel] = text
-            hits += find_hits(rel, "comment", True, "", lines, glossary)
+            hits += drop_names(find_hits(rel, "comment", True, "", lines, glossary), text)
     return root, hits, areas, texts
 
 

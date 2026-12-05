@@ -72,6 +72,7 @@ class Refs(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.refs = []          # (tag, url)
         self.inline = 0
+        self.lazy_media = 0     # inside a <video>/<audio> that downloads only when played
 
     def handle_starttag(self, tag, attrs):
         a = {k: (v or "") for k, v in attrs}
@@ -81,6 +82,13 @@ class Refs(HTMLParser):
             if not (a.get("rel", "").lower() == "preload" and a.get("as", "") not in ("script", "style", "font", "image", "")):
                 self.refs.append(("link", a["href"]))
         elif tag in ("img", "source", "video", "audio", "embed", "iframe", "input"):
+            if tag in ("video", "audio"):
+                # without autoplay and preload="auto" a browser fetches only the header (metadata) until play is pressed
+                self.lazy_media = 0 if ("autoplay" in a or a.get("preload", "").lower() == "auto") else 1
+            if (tag in ("video", "audio") or (tag == "source" and self.lazy_media)) and self.lazy_media:
+                if a.get("poster"):
+                    self.refs.append(("poster", a["poster"]))
+                return
             if a.get("src") and (tag != "input" or a.get("type") == "image"):
                 self.refs.append((tag, a["src"]))
             for key in ("srcset",):
@@ -92,6 +100,10 @@ class Refs(HTMLParser):
                 self.refs.append(("poster", a["poster"]))
         elif tag == "object" and a.get("data"):
             self.refs.append(("object", a["data"]))
+
+    def handle_endtag(self, tag):
+        if tag in ("video", "audio"):
+            self.lazy_media = 0
 
     def handle_data(self, data):
         pass
