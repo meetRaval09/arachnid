@@ -146,7 +146,8 @@ MONTHS = {"january": 31, "february": 29, "march": 31, "april": 30, "may": 31, "j
           "october": 31, "november": 30, "december": 31}
 DATE_RX = [re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(" + "|".join(MONTHS) + r")(?:,?\s+(\d{4}))?\b", re.I),
            re.compile(r"\b(" + "|".join(MONTHS) + r")\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b", re.I)]
-MID_END = re.compile(r"\b(and|or|but|the|a|an|of|to|with|for|in|on|at|by|that|which|because|if|as|than)\s*[.!?]?\s*$", re.I)
+# words a sentence can never end on ('for', 'with', 'of' ... can: "what to look for", "the data we tested with")
+MID_END = re.compile(r"\b(and|or|but|the|a|an|because|than)\s*[.!?]?\s*$", re.I)
 
 
 def leap(y):
@@ -334,6 +335,19 @@ def looks_english(texts):
         return True
 
 
+def lowercase_style(texts):
+    """True for text written in lowercase on purpose ("now go brag. we used it on this project."): most of its
+    sentences and text blocks start with a small letter, so a small letter is its house style, not a slip."""
+    starts = []
+    for t in texts:
+        t = t.strip()
+        m = re.search(r"[A-Za-z]", t)
+        if m and m.start() <= 2:
+            starts.append(m.group(0))
+        starts += re.findall(r"[.!?]\s+([A-Za-z])", t)
+    return len(starts) >= 8 and sum(c.islower() for c in starts) >= .6 * len(starts)
+
+
 def is_word_list(text):
     """A file of one word per line (nouns.txt, adjectives.txt) is data, not sentences."""
     lines = [x for x in text.split("\n") if x.strip()]
@@ -350,6 +364,7 @@ def analyse_file(rel, text, ext):
     orig_lines = text.split("\n")
     out = []
     seen_sent = Counter()
+    lower_style = lowercase_style([t for p in paras for _, t in p])
     for para in paras:
         # a line that starts with punctuation continues the one before it ("...constructor\n</a>. Runs"): join it
         # without a visible space (same length, so line numbers still line up), or it reads as "constructor . Runs"
@@ -373,6 +388,8 @@ def analyse_file(rel, text, ext):
                         "context": ("..." if ctx_a else "") + joined[ctx_a:ctx_b] + ("..." if ctx_b < len(joined) else ""),
                         "blunt": blunt, "fix": fixrepl, "fixable": bool(fixable and single and fixrepl is not None and ext in DOC_EXT)})
         for r in RULES:
+            if lower_style and r["id"] == "lowercase-sentence-start":
+                continue
             if page and not r["pages"]:
                 continue
             for m in r["rx"].finditer(joined):
@@ -394,6 +411,8 @@ def analyse_file(rel, text, ext):
             norm = re.sub(r"\W+", " ", sent.lower()).strip()
             if "code" in norm.split():
                 norm += " " + repr(codes)   # `XsdToStruct` and `XsdToStruct.jl` are different code - not the same sentence
+            if page and not sent.rstrip().endswith((".", "!", "?")):
+                continue                    # button and badge labels ("Download on the App Store") repeat by design
             if len(norm.split()) >= 6:
                 seen_sent[norm] += 1
                 if seen_sent[norm] == 2:

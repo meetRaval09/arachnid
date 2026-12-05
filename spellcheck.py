@@ -86,6 +86,7 @@ JOINED = {"noone": "no one", "alot": "a lot", "eachother": "each other", "infact
 
 # Words that are normal in code but missing from an everyday English dictionary.
 TECH_WORDS = set("""
+tech app apps cert certs onboard onboarded onboarding clicky clickier
 kube kubectl kubeconfig kubecontext kwargs buildah podman acr ecr gcr webserver pyenv venv virtualenv checksum checksums dtype dtypes
 struct structs tuple tuples bitfield bitfields dict dicts multi ruleset rulesets genrule genrules matlab opam libelf libdw itanium
 makie charset charsets breakpoint codepage elif endif ifdef ifndef typedef sizeof performant mssql commandline
@@ -497,7 +498,19 @@ class Engine:
         for a, b in self.BRITISH:  # British spelling of a word we know (colour, organise, centre ...)
             if a in lw and self._in(lw.replace(a, b)):
                 return True
-        return self._morph(lw)
+        return self._morph(lw) or self._compound(lw)
+
+    def _compound(self, lw):
+        """Two everyday words written as one (hardcode, scanline, clownfish, standover).  Only for words of 8+ letters,
+        so a short typo can never hide behind it."""
+        if len(lw) < 8:
+            return False
+        for i in range(3, len(lw) - 2):
+            a, b = lw[:i], lw[i:]
+            if self._in(a) and (self._in(b) or self._morph(b)) and self.sp.word_usage_frequency(a) >= 1e-6 \
+                    and (self.sp.word_usage_frequency(b) >= 1e-6 or self._morph(b)):
+                return True
+        return False
 
     def _morph(self, lw):
         """Word = known word + a common prefix and/or ending (upscaled, navigations, lossless, uncached ...)."""
