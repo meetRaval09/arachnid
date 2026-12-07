@@ -767,6 +767,64 @@ def main():
         hit = {(k[1] or "").rsplit("/", 1)[-1] for k in kinds("html-form-shadow")}
         check("form.submit() in the page's own script is still found", "inline.html" in hit, str(kinds("html-form-shadow")))
         check("form.submit() in a script file the page loads is still found", "loaded.html" in hit, str(kinds("html-form-shadow")))
+
+        print("Case: brag (latent-spaces/brag, what was wrongly reported)")
+        br = tmp / "brag"
+        (br / "site" / "media").mkdir(parents=True)
+        (br / "skills" / "refs").mkdir(parents=True)
+        (br / "PRODUCT.md").write_text(
+            "# Product\n\n## Users\n\nTech-adjacent people who use apps every day and get onboarded quickly. Never hardcode a key,\n"
+            "and keep each scanline sharp for the clownfish photos. The cert page loads first.\n", encoding="utf-8")
+        (br / "skills" / "refs" / "inspect.md").write_text(
+            "# Inspect\n\n## What to look for\n\nRead the README and the examples first.\n\n"
+            "Open the fixtures folder: sample inputs and outputs the team tested with.\n", encoding="utf-8")
+        (br / "skills" / "refs" / "audio.md").write_text(
+            "# Audio\n\nSound files live under `sfx/{casino,impact,ui}/` in the skill folder.\n\n"
+            "The family sounds (casino, impact, ui) live directly under that folder, one file per sound.\n", encoding="utf-8")
+        (br / "site" / "main.js").write_text(
+            "// navigator.clipboard only exists in secure contexts (https / localhost), so on a phone\n"
+            "// hitting the dev server over plain http we fall back to an older copy method.\n"
+            "export const copy = (t) => navigator.clipboard.writeText(t);\n", encoding="utf-8")
+        (br / "site" / "media" / "demo.mp4").write_bytes(os.urandom(3_000_000))
+        (br / "site" / "index.html").write_text(
+            "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+            "<title>brag</title></head>\n<body>\n<nav><a href=\"#examples\">examples</a> <a href=\"#install\">install</a> "
+            "<a href=\"https://github.com/latent-spaces/brag\">github</a></nav>\n"
+            "<h1>you built it. now brag.</h1>\n<p>an agent skill that turns the project you built into a short video.</p>\n"
+            "<p>we used it on this very project. that's the demo. it runs on your machine.</p>\n"
+            "<p>no account needed. no upload either. just run it.</p>\n"
+            "<a href=\"#d\" class=\"store\"><span>Download on the</span> <span>Hay Store for horses everywhere</span></a>\n"
+            "<video src=\"media/demo.mp4\" controls preload=\"metadata\"></video>\n"
+            "<footer><a href=\"#d\" class=\"store\"><span>Download on the</span> <span>Hay Store for horses everywhere</span></a></footer>\n"
+            "</body>\n</html>\n", encoding="utf-8")
+        got = scan(br)
+        sp = [k[3] for k in kinds("spelling")]
+        check("tech, apps, onboarded, hardcode, scanline, clownfish and cert are not spelling mistakes", not sp, str(sp))
+        tm = kinds("terminology")
+        check("'ui' used as a folder name and 'https' next to '/' are not terminology slips", not [k for k in tm if "'ui'" in k[3] or "'https'" in k[3]], str(tm))
+        check("'github' on a page written all in lowercase is its style, not a slip", not [k for k in tm if "'github'" in k[3]], str(tm))
+        check("'What to look for' and '...tested with.' are not unfinished sentences", not kinds("ends-mid-thought"), str(kinds("ends-mid-thought")))
+        check("small sentence starts on a page written all in lowercase are its style", not kinds("lowercase-sentence-start"), str(kinds("lowercase-sentence-start")))
+        check("a store badge repeated in the hero and the footer is not a repeated sentence", not kinds("repeated-sentence"), str(kinds("repeated-sentence")))
+        check("a video that only loads when played does not count towards the page weight", not kinds("page-budget"), str(kinds("page-budget")))
+
+        print("Case: the same shapes, but real problems")
+        bx = tmp / "brag-real"
+        (bx / "media").mkdir(parents=True)
+        (bx / "notes.md").write_text(
+            "# Notes\n\nWe recieve the orders every morning and check them by hand.\n\nThe build runs on Github every night and\n", encoding="utf-8")
+        (bx / "media" / "demo.mp4").write_bytes(os.urandom(3_000_000))
+        (bx / "index.html").write_text(
+            "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+            "<title>Shop</title></head>\n<body>\n<h1>Welcome to the Shop</h1>\n<p>We ship every day. Orders arrive fast. the parcel is tracked. Returns are free.</p>\n"
+            "<p>Our team answers within a day. Prices include tax. Delivery is free over 499. Pay by card or cash.</p>\n"
+            "<video src=\"media/demo.mp4\" autoplay muted loop></video>\n</body>\n</html>\n", encoding="utf-8")
+        got = scan(bx)
+        check("a real typo (recieve) is still found", any("recieve" in k[3] for k in kinds("spelling")), str(kinds("spelling")))
+        check("'Github' in normal prose is still corrected to GitHub", any("Github" in k[3] for k in kinds("terminology")), str(kinds("terminology")))
+        check("a text that really stops on 'and' is still found", bool(kinds("ends-mid-thought")), str(kinds("ends-mid-thought")))
+        check("a small sentence start on a normal page is still found", bool(kinds("lowercase-sentence-start")), str(kinds("lowercase-sentence-start")))
+        check("an autoplaying video still counts towards the page weight", bool(kinds("page-budget")), str(kinds("page-budget")))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("\nREGRESSION TEST: %d passed, %d failed" % (len(OK), len(BAD)))
