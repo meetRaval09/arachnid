@@ -80,6 +80,10 @@ BRANDS = [
     ("USB", r"usb", False), ("SQL", r"sql", False), ("HTTPS", r"https", False), ("HTTP", r"http", False), ("UI", r"ui", False), ("UX", r"ux", False),
     ("FAQ", r"faq", True), ("CMS", r"cms", False), ("CDN", r"cdn", True), ("SDK", r"sdk", True), ("CLI", r"cli", True), ("IDE", r"ide", True),
 ]
+# the full official name is right too: "Visual Studio Code" is not a misspelling of "VS Code"
+# error messages that programs print in American spelling - quoting one must keep it word for word
+ERROR_TEXT = re.compile(r"\bis not recogni[sz]ed\b|\bnot recogni[sz]ed as (?:an internal|the name)|\bunrecogni[sz]ed (?:option|argument|command)", re.I)
+ALSO_OFFICIAL = {"VS Code": {"Visual Studio Code"}}
 # one name for one thing: the project's own majority decides (all spellings mean the same word)
 CONSISTENCY = [
     ["email", "e-mail"], ["website", "web site", "web-site"], ["username", "user name", "user-name"],
@@ -207,6 +211,15 @@ def doc_lines(text, ext):
             yield n + 1, raw, protect(raw)
 
 
+QUOTED = re.compile(r'"[^"\n]{1,80}"|\u201c[^\u201d\n]{1,80}\u201d')
+
+
+def quoted_in(line, start):
+    """Spans of "double-quoted text" in the comment part of a line: a quoted message or example is written
+    exactly as the program shows it, so its words are not ours to change."""
+    return [(m.start(), m.end()) for m in QUOTED.finditer(line, start)]
+
+
 def comment_lines(text, ext):
     style = COMMENT_STYLE.get(ext)
     if not style:
@@ -219,9 +232,9 @@ def comment_lines(text, ext):
             end = line.find(b_close)
             if end >= 0:
                 in_block = False
-                yield n, line, [(end, len(line))]
+                yield n, line, [(end, len(line))] + quoted_in(line, 0)
             else:
-                yield n, line, []
+                yield n, line, quoted_in(line, 0)
             continue
         cands = []
         if line_mark:
@@ -229,7 +242,7 @@ def comment_lines(text, ext):
             while i >= 0:
                 before = line[:i]
                 quotes = before.count('"') + before.count("'") + before.count("`")
-                if quotes % 2 == 0 and not (line_mark == "//" and i > 0 and line[i - 1] == ":") and not (line_mark == "#" and line[i:i + 2] in ("#!", "#[", "#{")):
+                if quotes % 2 == 0 and not (line_mark == "//" and i > 0 and line[i - 1] in ":\\") and not (line_mark == "#" and line[i:i + 2] in ("#!", "#[", "#{")):
                     cands.append((i, "line"))
                     break
                 i = line.find(line_mark, i + 1)
@@ -245,14 +258,14 @@ def comment_lines(text, ext):
             continue
         i, kind = min(cands)
         if kind == "line":
-            yield n, line, protect(line, [(0, i + len(line_mark))])
+            yield n, line, protect(line, [(0, i + len(line_mark))] + quoted_in(line, i))
         else:
             end = line.find(b_close, i + len(b_open))
             if end >= 0:
-                yield n, line, protect(line, [(0, i + len(b_open)), (end, len(line))])
+                yield n, line, protect(line, [(0, i + len(b_open)), (end, len(line))] + quoted_in(line, i))
             else:
                 in_block = True
-                yield n, line, protect(line, [(0, i + len(b_open))])
+                yield n, line, protect(line, [(0, i + len(b_open))] + quoted_in(line, i))
 
 
 def page_lines(text):
@@ -314,7 +327,7 @@ def find_hits(rel, area, editable, why_not, lines, glossary):
                     continue
                 surface = m.group(0)
                 new = c + ("s" if pl and m.group(1) else "")
-                if surface == new:
+                if surface == new or surface in ALSO_OFFICIAL.get(c, ()):
                     hits.append(Hit(file=rel, line=ln, start=m.start(), end=m.end(), surface=surface, repl=new, family=c, kind="official-ok",
                                     editable=False, why_not="", area=area))
                 else:
@@ -340,6 +353,8 @@ def find_hits(rel, area, editable, why_not, lines, glossary):
                     continue
                 if s[:1].isupper() and not sentence_start(line, m.start()):
                     continue                                   # "Atlas Fitness Centre" is a name
+                if ERROR_TEXT.search(line[max(0, m.start() - 12):m.end() + 40]) and re.search(r"[`'\"]", line[:m.start()]):
+                    continue                                   # quotes the program's own error message
                 is_uk = s.lower().startswith(uk)
                 hits.append(Hit(file=rel, line=ln, start=m.start(), end=m.end(), surface=s, repl=None, family=("uk" if is_uk else "us"),
                                 kind="ukus:" + uk, editable=editable, why_not=why_not, area=area))
@@ -349,6 +364,7 @@ def find_hits(rel, area, editable, why_not, lines, glossary):
                     hits.append(Hit(file=rel, line=ln, start=m.start(), end=m.end(), surface=m.group(0), repl=r, family="plain", kind="plain",
                                     editable=False, why_not=why, area=area))
     return hits
+
 
 
 def swap_ukus(surface, uk, us, to_uk):

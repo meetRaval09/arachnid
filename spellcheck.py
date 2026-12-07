@@ -86,6 +86,7 @@ JOINED = {"noone": "no one", "alot": "a lot", "eachother": "each other", "infact
 
 # Words that are normal in code but missing from an everyday English dictionary.
 TECH_WORDS = set("""
+nsis blit blits blitted blitting zoomies uvicorn diff diffs diffed diffing webhook webhooks
 tech app apps cert certs onboard onboarded onboarding clicky clickier
 kube kubectl kubeconfig kubecontext kwargs buildah podman acr ecr gcr webserver pyenv venv virtualenv checksum checksums dtype dtypes
 struct structs tuple tuples bitfield bitfields dict dicts multi ruleset rulesets genrule genrules matlab opam libelf libdw itanium
@@ -480,7 +481,7 @@ class Engine:
 
     BRITISH = (("our", "or"), ("ise", "ize"), ("isa", "iza"), ("ys", "yz"), ("tre", "ter"), ("ogue", "og"),
                ("ence", "ense"), ("lling", "ling"), ("lled", "led"), ("ller", "ler"), ("ae", "e"), ("oe", "e"),
-               ("amme", "am"), ("ntring", "ntering"), ("grey", "gray"), ("ageing", "aging"), ("judgement", "judgment"))
+               ("amme", "am"), ("ntring", "ntering"), ("tred", "tered"), ("tres", "ters"), ("grey", "gray"), ("ageing", "aging"), ("judgement", "judgment"))
 
     PREFIXES = ("", "un", "re", "pre", "over", "under", "non", "sub", "auto", "multi", "anti", "de", "dis", "mis",
                 "co", "inter", "out", "up", "down", "semi", "micro", "macro", "mini", "meta", "hyper", "cross", "self")

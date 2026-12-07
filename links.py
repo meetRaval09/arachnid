@@ -65,6 +65,60 @@ def package_of(path):
     return "/".join(parts[:2]) if parts[0].startswith("@") and len(parts) > 1 else parts[0]
 
 
+VITE_CONFIG = re.compile(r"^(?:.*/)?(?:electron\.)?vite(?:st)?\.config\.(?:js|ts|mjs|mts|cjs|cts)$")
+_CFG_PATH = r"""(?:resolve\([^,()]*,\s*|join\([^,()]*,\s*)?['"]([^'"]*)['"]\)?"""
+VITE_ROOT = re.compile(r"\broot\s*:\s*" + _CFG_PATH)
+VITE_PUBLIC = re.compile(r"\bpublicDir\s*:\s*(?:false\b|" + _CFG_PATH + ")")
+
+
+def _clean_dir(base, d):
+    d = posixpath.normpath(posixpath.join(base, d.replace("\\", "/")))
+    return "" if d in (".", "") else d.strip("/")
+
+
+def vite_public_dirs(project):
+    """Vite serves its public folder (default <root>/public, or publicDir in the config) at the site root:
+    <img src="./icon.png"> on a page in <root> loads <publicDir>/icon.png.  Returns [(vite root, public dir)]."""
+    pairs = []
+    for rel in project.files:
+        if not VITE_CONFIG.match(rel):
+            continue
+        try:
+            text = (project.root / rel).read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        base = posixpath.dirname(rel)
+        roots = [_clean_dir(base, m.group(1)) for m in VITE_ROOT.finditer(text) if m.group(1) is not None]
+        publics = [m for m in VITE_PUBLIC.finditer(text)]
+        if not roots:
+            roots = [base.strip("/")]
+        for r in roots:
+            if publics:
+                for m in publics:
+                    if m.group(1) is not None:                     # publicDir: false turns it off
+                        pairs.append((r, _clean_dir(base, m.group(1))))
+            else:
+                pairs.append((r, (r + "/public").strip("/")))
+    return pairs
+
+
+def from_public_dir(pairs, page, raw, exists):
+    raw = raw.replace("\\", "/")
+    target = raw.lstrip("/") if raw.startswith("/") else posixpath.normpath(posixpath.join(posixpath.dirname(page), raw))
+    for vroot, pub in pairs:
+        if raw.startswith("/"):
+            sub = target
+        elif not vroot:
+            sub = target
+        elif target.startswith(vroot + "/"):
+            sub = target[len(vroot) + 1:]
+        else:
+            continue
+        if exists(posixpath.join(pub, sub) if pub else sub):
+            return True
+    return False
+
+
 def tag_before(text, pos):
     i = text.rfind("<", 0, pos)
     if i < 0:
@@ -85,6 +139,7 @@ def check(root):
         lower.setdefault(f.lower(), f)
     exists_ci = lambda p: p.lower() in lower
     packages = declared_packages(root)
+    public = vite_public_dirs(project)
     out = []
     pages = 0
     for rel, size in files.items():
@@ -119,6 +174,8 @@ def check(root):
                 continue
             if dedupe.resolve(project, r, exists):
                 continue
+            if public and from_public_dir(public, rel, raw, exists):
+                continue                                   # served from the Vite public folder at the site root
             ci = dedupe.resolve(project, r, exists_ci)
             if ci:
                 real = lower[ci[0][0].lower()]

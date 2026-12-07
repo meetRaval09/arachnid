@@ -585,6 +585,100 @@ def is_library(rel, text):
         (len(text) > 15000 and re.search(r"/\*!|@license|\(c\) \d{4}|Copyright \(c\)|MIT License", text[:800]))
 
 
+
+def _top_split(expr, ch):
+    """Positions of `ch` at the top level of expr (outside quotes, template literals and brackets)."""
+    pos, depth, q, i = [], 0, None, 0
+    while i < len(expr):
+        c = expr[i]
+        if q:
+            if c == "\\":
+                i += 2
+                continue
+            if q == "`" and expr.startswith("${", i):
+                j = _brace_end(expr, i + 1)
+                i = j + 1
+                continue
+            if c == q:
+                q = None
+        elif c in "'\"`":
+            q = c
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == ch and depth == 0:
+            pos.append(i)
+        i += 1
+    return pos
+
+
+def _brace_end(expr, open_at):
+    depth, q, i = 0, None, open_at
+    while i < len(expr):
+        c = expr[i]
+        if q:
+            if c == "\\":
+                i += 2
+                continue
+            if c == q:
+                q = None
+        elif c in "'\"`":
+            q = c
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return len(expr)
+
+
+def fixed_html(expr, text, depth=0):
+    """True when the HTML can only ever be text written in the code: string literals, a choice between them
+    (a ? 'x' : 'y'), a CONSTANT, or a template whose ${...} parts are all of those.  Then no visitor's text
+    can reach the page, so innerHTML is not an injection point."""
+    e = expr.strip().rstrip(";").strip()
+    while e.startswith("(") and e.endswith(")") and _brace_like_wrap(e):
+        e = e[1:-1].strip()
+    if depth > 6 or not e:
+        return False
+    if re.fullmatch(r"'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\"", e):
+        return True
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", e):
+        return True
+    qs = _top_split(e, "?")
+    if qs:
+        cs = [c for c in _top_split(e, ":") if c > qs[0]]
+        if cs:
+            return fixed_html(e[qs[0] + 1:cs[0]], text, depth + 1) and fixed_html(e[cs[0] + 1:], text, depth + 1)
+        return False
+    if e.startswith("`") and e.endswith("`") and len(e) >= 2:
+        i = 1
+        while True:
+            j = e.find("${", i)
+            if j < 0:
+                return True
+            k = _brace_end(e, j + 1)
+            if not fixed_html(e[j + 2:k], text, depth + 1):
+                return False
+            i = k + 1
+    if re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", e):
+        return True                     # a CONSTANT the developer wrote
+    if re.fullmatch(r"[A-Za-z_$][\w$]*", e) and re.search(r"\bfor\s*\(\s*(?:const|let|var)\s+%s\s+of\s+[A-Z][A-Z0-9_]+\s*\)" % re.escape(e), text):
+        return True                     # for (const id of PET_IDS): each value comes from a CONSTANT list
+    return False
+
+
+def _brace_like_wrap(e):
+    depth = 0
+    for i, c in enumerate(e):
+        depth += {"(": 1, ")": -1}.get(c, 0)
+        if depth == 0 and i < len(e) - 1:
+            return False
+    return True
+
 def check_js(rel, text):
     out = []
     lines_ = text.split("\n")
@@ -642,6 +736,8 @@ def check_js(rel, text):
             continue
         if "${" not in val and not re.search(r"[A-Za-z_$]", re.sub(r"(['\"`])\s*\1", "", vcode)):
             continue
+        if fixed_html(val, text):
+            continue                    # only fixed text: 'Done' / CHECK / `${n === 1 ? '' : 's'}` - nothing a visitor typed
         add(out, rel, _line(text, m.start()), "sec-xss", "`.%s %s %s`" % (m.group(1), m.group(2), val[:40]), alarm=bool(taint_re.search(value_of(val, m.end()))))
     for m in re.finditer(r"\b(insertAdjacentHTML|document\.write(ln)?)\s*\(", code):
         a, b = call_args(m.end() - 1)

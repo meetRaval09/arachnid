@@ -242,7 +242,7 @@ def js_calls(rel, text, fs):
                 j += 1
             if re.search(r"\breturn\b\s*[^;\s}]", code[end:j]):
                 handled = True     # the async function gives back a result: if the fetch fails, the caller gets the error
-        if re.search(r"(?:\breturn|=>)\s*(?:await\s+)?$", code[:m.start()]):
+        if re.search(r"(?:\breturn|=>)\s*(?:await\s+)?(?:[\w$]+\.)*$", code[:m.start()]):
             handled = True     # `return fetch(...)` / `=> fetch(...)`: the caller gets the promise and handles errors
         if not handled and not chain and re.match(r"\s*(?:;|\n|$)", code[end:]) and re.search(r"(?:^|[;{}\n])\s*$", code[:m.start()]):
             continue            # `fetch(url);` alone: a deliberate "poke the server" - nothing waits for the answer
@@ -259,6 +259,7 @@ def js_calls(rel, text, fs):
 
 def generic(rel, text, fs, conns, is_html):
     local_ok = bool(LOCAL_OK.search(rel))
+    code = insights.code_only(text) if not is_html else text
     for rx, label in TLS_OFF:
         for m in re.finditer(rx, text):
             fs.append(finding("critical", "tls-off", rel, insights.line_of(text, m.start()), "certificate checking is switched off (%s)" % label,
@@ -300,7 +301,8 @@ def generic(rel, text, fs, conns, is_html):
             fs.append(finding("warning", "bare-ip", rel, line, "address uses a bare IP number: %s" % u[:70],
                               "only works on your own network" if private else "breaks if the server ever moves, and a bare IP cannot have a normal https certificate",
                               "use a domain name (and https)", {"url": u}))
-        elif host in ("localhost", "127.0.0.1", "0.0.0.0") and not local_ok and not is_html:
+        elif host in ("localhost", "127.0.0.1", "0.0.0.0") and not local_ok and not is_html and code[m.start():m.end()].strip():
+            # (an address written only in a comment - "open http://localhost:5173 while npm start runs" - connects to nothing)
             fs.append(finding("warning", "localhost-left", rel, line, "address points at your own computer: %s" % u[:70],
                               "works on your machine only - for real visitors it fails or (worse) calls their own computer", "read the address from configuration (a base URL setting)", {"url": u}))
         elif low.startswith(("http://", "ws://")) and host not in IGNORE_HOSTS and not local_ok and not is_html and not deps.is_manifest(rel) and not host.endswith((".local", ".internal")):
