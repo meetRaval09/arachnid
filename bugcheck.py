@@ -577,6 +577,14 @@ RULES = {
 }
 
 
+
+def _uses_electron(root):
+    try:
+        pj = json.loads((Path(root) / "package.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(pj, dict) and any(isinstance(pj.get(k), dict) and "electron" in pj[k] for k in ("dependencies", "devDependencies"))
+
 def add(out, rel, line, kind, detail):
     out.append({"file": rel, "line": int(line or 0), "kind": kind, "detail": detail})
 
@@ -2467,6 +2475,14 @@ def check_css(rel, text, rendered=None):
 BUILD_DIRS = ("dist/", "build/", "lib/", "out/", "es/", "cjs/", "esm/", "umd/", ".next/", "public/build/")
 
 
+
+def _installed_pkg(path, pj):
+    """'node_modules/@scope/pkg/x.js' -> is that package listed in package.json (so npm install brings the file)?"""
+    rest = path.split("node_modules/", 1)[1].split("/")
+    name = "/".join(rest[:2]) if rest[0].startswith("@") else rest[0]
+    return any(name in (pj.get(k) or {}) for k in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+               if isinstance(pj.get(k), dict))
+
 def check_json(rel, text, project_root, files):
     out = []
     dups = []
@@ -2503,6 +2519,8 @@ def check_json(rel, text, project_root, files):
                 continue
             for sm in re.finditer(r"\b(?:node|nodemon|ts-node|tsx|python3?|deno run|bun)\s+(?:--?[\w-]+(?:=\S+)?\s+)*([\w./-]+\.(?:js|mjs|cjs|ts|py))\b", cmd):
                 target = sm.group(1)
+                if "node_modules/" in target and _installed_pkg(target, data):
+                    continue                # node_modules/electron/install.js appears with npm install
                 if not re.sub(r"^(?:\./)+", "", target).startswith(BUILD_DIRS) and not exists(target):
                     hit = re.search(r'"%s"\s*:' % re.escape(name), text)
                     add(out, rel, _line(text, hit.start()) if hit else 1, "json-missing-file", "script \"%s\" runs %s" % (name, target))
@@ -4200,6 +4218,7 @@ def check(root):
                 rendered |= set(re.findall(r"[A-Za-z_][\w-]*", " ".join(g for g in vm.groups() if g)))
     # the project's own assert() that is never switched off (Redis serverAssert style): side effects in it are safe
     c_assert_on = any(re.search(r"(?m)^\s*#\s*define\s+assert\s*\(", t) for r, t in texts.items() if r.lower().endswith(".h"))
+    desktop_app = _uses_electron(project.root)
     for rel, text in texts.items():
         ext = rel.rsplit(".", 1)[-1].lower()
         test = bool(TEST_PATH.search(rel))
@@ -4210,6 +4229,8 @@ def check(root):
                 found += check_js(rel, text)
             elif ext in ("html", "htm"):
                 fs, page = check_html(rel, text)
+                if desktop_app:             # an Electron window is a desktop window, not a phone screen
+                    fs = [f for f in fs if f["kind"] != "html-no-viewport"]
                 found += fs
                 pages[rel] = page
             elif ext == "css":

@@ -261,6 +261,23 @@ def finding(cat, conf, rel, line, what, tip, rule=""):
 
 
 # ---------------------------------------------------------------------------------------------------------------
+
+COMPONENT = re.compile(r"\buseEffect\b|\bcomponentDidMount\b|\bmounted\s*\(|\bonMounted\b|\bconnectedCallback\b|\bngOnInit\b|"
+                       r"\bextends\s+(?:React\.)?(?:Pure)?Component\b|\$effect\b|\bonMount\b")
+
+
+def timer_is_fine(body, o):
+    """setInterval that is not a leak: (1) kept in a variable that IS stopped - clearTimeout stops an interval too
+    (this.timer = setInterval(...) ... clearTimeout(this.timer)); (2) started once, with its id thrown away, in a file
+    with no components that come and go - a clock for the whole app or page, which ends when the app or page does."""
+    m = re.search(r"([\w$.]+)\s*=\s*(?:window\.|globalThis\.)?$", body[max(0, o.start() - 120):o.start()])
+    if m:
+        name = re.escape(m.group(1))
+        return bool(re.search(r"\bclear(?:Interval|Timeout)\(\s*" + name + r"\s*\)", body))
+    alone = re.search(r"(?:^|[;{}\n])\s*(?:void\s+)?(?:window\.|globalThis\.|self\.)?$", body[max(0, o.start() - 120):o.start()])
+    return bool(alone) and not COMPONENT.search(body)
+
+
 def leaks_and_memory(proj):
     out = []
     for rel, text in proj.texts.items():
@@ -291,6 +308,10 @@ def leaks_and_memory(proj):
                 first = alone[0] if alone else first
             else:
                 bad = closes == 0 if r["mode"] == "none" else (len(opens) - closes >= 2)
+            if bad and r["id"] == "timer-never-stopped":
+                opens = [o for o in opens if not timer_is_fine(body, o)]
+                bad = bool(opens)
+                first = opens[0] if opens else first
             if bad:
                 n = len(opens)
                 detail = "%s (%d place%s, %d matching clean-up)" % (r["msg"], n, "" if n == 1 else "s", closes)
@@ -496,12 +517,37 @@ ENTRY_STEMS = {"index", "main", "app", "__init__", "__main__", "setup", "manage"
                "worker", "service-worker", "sw", "404", "500", "_app", "_document", "layout", "page", "route", "middleware"}
 
 
+TEMPLATE_STR = re.compile(r"`([^`\n]*\$\{[^`\n]*)`")
+CONCAT_NAME = re.compile(r"""['"]([\w\-./]*?)['"]\s*\+\s*[\w$.\[\]()'"]+?\s*\+\s*['"]([\w\-]*\.[A-Za-z0-9]{2,5})['"]""")
+
+
+def built_names(texts):
+    """File names the code builds from pieces: `${dir}/eyes_${mood}.png` or 'eyes_' + mood + '.png' load
+    eyes_happy.png, eyes_sad.png ... without ever writing those names.  Returns {rel: [regex of the name]}."""
+    out = defaultdict(list)
+    for rel, t in texts.items():
+        for m in TEMPLATE_STR.finditer(t):
+            seg = re.sub(r"\$\{[^}]*\}", "\0", m.group(1)).split("/")[-1].lower()
+            if "\0" not in seg or not re.search(r"\.[a-z0-9]{2,5}$", seg):
+                continue
+            stem = re.sub(r"\.[a-z0-9]{2,5}$", "", seg)
+            if len(stem.replace("\0", "")) < 2:
+                continue                           # `${name}.png` could be any picture: too loose to count as a use
+            out[rel].append(re.compile("^" + "[^/]+".join(re.escape(x) for x in seg.split("\0")) + "$"))
+        for m in CONCAT_NAME.finditer(t):
+            head = m.group(1).split("/")[-1].lower()
+            if len(head) >= 2:
+                out[rel].append(re.compile("^" + re.escape(head) + "[^/]+" + re.escape(m.group(2).lower()) + "$"))
+    return out
+
+
 def unreferenced_files(proj):
     out = []
     names_in = defaultdict(set)                    # lowercase token (file name or stem) -> files mentioning it
     for rel, t in proj.texts.items():
         for tok in set(re.findall(r"[A-Za-z0-9_\-.@]+", t.lower())):
             names_in[tok].add(rel)
+    patterns = built_names(proj.texts)
     for rel in proj.sizes:
         p = Path(rel)
         x = ext_of(p)
@@ -513,11 +559,15 @@ def unreferenced_files(proj):
             continue
         if x in ("html", "htm"):
             continue                              # pages are reached by URL, not by name from another file
+        if base.endswith(".d.ts"):
+            continue                              # TypeScript reads type files (env.d.ts) by itself, through tsconfig
         if x in ("c", "cc", "cpp", "cxx", "m", "mm"):
             continue                              # C/C++ source files are reached by the build (make, CMake globs), not by name
         refs = (names_in.get(base, set()) | names_in.get(stem, set())) - {rel}
         if refs:
             continue
+        if any(rx.match(base) for src, rxs in patterns.items() if src != rel for rx in rxs):
+            continue                              # its name is built in the code (eyes_${mood}.png)
         web = bool(re.match(r"(public|static|assets|www|media)/", rel))
         conf = "low" if (web or x in CODE_EXT and FAMILY.get(x) in ("js", "py")) else "medium"
         kind = "asset" if x in ASSET_EXT else "file"

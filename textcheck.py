@@ -51,6 +51,12 @@ SKIP_NAMES = re.compile(r"^(requirements.*\.txt|robots\.txt|cmakelists\.txt|lice
 MAX_BYTES = 400_000
 
 
+def marked_label(word, para, orig_lines):
+    """Is `word` written as **word**, *word*, _word_ or `word` in the paragraph's source lines?"""
+    rx = re.compile(r"(\*\*|__|\*|_|`)" + re.escape(word) + r"\1")
+    return any(rx.search(orig_lines[ln - 1]) for ln, _ in para if 0 < ln <= len(orig_lines))
+
+
 def recase(src, repl):
     return (repl[0].upper() + repl[1:]) if src[:1].isupper() else repl
 
@@ -395,6 +401,8 @@ def analyse_file(rel, text, ext):
             for m in r["rx"].finditer(joined):
                 if r["exclude"] and r["exclude"](m):
                     continue
+                if r["id"] == "lowercase-sentence-start" and marked_label(m.group(2), para, orig_lines):
+                    continue                # **check** means ...: a label set in bold or code keeps its own case
                 repl = r["repl"](m) if r["repl"] else None
                 add(r["id"], r["conf"], m.start(), m.end(), m.group(0), r["blunt"](m), repl, r["fix"])
         for s, e, says, why in date_problems(joined):

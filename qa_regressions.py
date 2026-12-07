@@ -825,6 +825,122 @@ def main():
         check("a text that really stops on 'and' is still found", bool(kinds("ends-mid-thought")), str(kinds("ends-mid-thought")))
         check("a small sentence start on a normal page is still found", bool(kinds("lowercase-sentence-start")), str(kinds("lowercase-sentence-start")))
         check("an autoplaying video still counts towards the page weight", bool(kinds("page-budget")), str(kinds("page-budget")))
+
+        print("Case: git-gremlin (premkajiwala-hub/git-gremlin, what was wrongly reported)")
+        gg = tmp / "git-gremlin"
+        for d in ("src/renderer", "src/main", "assets/pets/cat", "docs"):
+            (gg / d).mkdir(parents=True)
+        (gg / "package.json").write_text(json.dumps({
+            "name": "git-gremlin", "version": "1.0.0", "main": "./out/main/index.js",
+            "scripts": {"postinstall": "node node_modules/electron/install.js",
+                        "build": "electron-vite build && electron-builder --win nsis --x64"},
+            "devDependencies": {"electron": "^45.0.0", "electron-vite": "^6.0.0"}}, indent=2), encoding="utf-8")
+        (gg / "electron.vite.config.ts").write_text(
+            "import { resolve } from 'node:path'\nimport { defineConfig } from 'electron-vite'\nconst root = process.cwd()\n"
+            "export default defineConfig({\n  renderer: {\n    root: resolve(root, 'src/renderer'),\n"
+            "    publicDir: resolve(root, 'assets')\n  }\n})\n", encoding="utf-8")
+        (gg / "assets" / "icon.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+        for mood in ("happy", "sad", "alert"):
+            (gg / "assets" / "pets" / "cat" / ("eyes_%s.png" % mood)).write_bytes(b"\x89PNG\r\n\x1a\n" + mood.encode() * 9)
+        (gg / "src" / "renderer" / "hub.html").write_text(
+            "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Hub</title></head>\n<body>\n"
+            "<div class=\"brand\"><img src=\"./icon.png\" alt=\"\"></div>\n<div id=\"t\"></div><div id=\"c\"></div>\n"
+            "<script type=\"module\" src=\"./hub.ts\"></script>\n</body>\n</html>\n", encoding="utf-8")
+        (gg / "src" / "renderer" / "hub.ts").write_text(
+            "/**\n * Dev-only preview: open http://localhost:5173/hub.html while `npm start` is running.\n */\n"
+            "const CHECK = '<svg width=\"12\" height=\"12\"></svg>'\nconst PET_IDS = ['cat', 'dog'] as const\n"
+            "export function draw(editing: boolean, n: number, dir: string, mood: string) {\n"
+            "  const t = document.getElementById('t')!\n  const c = document.getElementById('c')!\n"
+            "  t.innerHTML = editing ? 'Done' : 'Edit <span aria-hidden=\"true\">x</span>'\n"
+            "  c.innerHTML = n ? `contribution${n === 1 ? '' : 's'}<br>today` : 'not linked<br>yet'\n"
+            "  for (const id of PET_IDS) c.innerHTML += `<img alt=\"\" src=\"./pets/${id}/portrait.png\">`\n"
+            "  t.innerHTML = CHECK\n  return new Image().src = `${dir}/eyes_${mood}.png`\n}\n"
+            "// Keep \"x min ago\" fresh.\nwindow.setInterval(() => draw(false, 1, 'pets/cat', 'happy'), 30_000)\n", encoding="utf-8")
+        (gg / "src" / "renderer" / "env.d.ts").write_text("/// <reference types=\"vite/client\" />\n", encoding="utf-8")
+        (gg / "src" / "main" / "index.ts").write_text(
+            "import { net, shell, ipcMain } from 'electron'\n"
+            "// Blit the frame, centred on the pet; the colour stays the same and the behaviour is organised.\n"
+            "/** \"Sniffing api (3/12)\" while scanning: the label shows the repo name as written. */\n"
+            "export const progress: string | null = null\n"
+            "const fetcher = (url: string) => net.fetch(url)\n"
+            "export async function scan(u: string) {\n  try {\n    return await (await fetcher(u)).json()\n  } catch {\n    return null\n  }\n}\n"
+            "ipcMain.handle('open', (_e, url: string) => {\n  if (/^https:\\/\\/github\\.com\\//.test(url)) void shell.openExternal(url)\n})\n"
+            "export class Updater {\n  timer: ReturnType<typeof setTimeout> | null = null\n"
+            "  start() {\n    this.timer = setTimeout(() => {\n      this.timer = setInterval(() => void scan('https://api.github.com'), 3_600_000)\n    }, 5000)\n  }\n"
+            "  stop() {\n    if (this.timer) clearTimeout(this.timer)\n  }\n}\n", encoding="utf-8")
+        (gg / "docs" / "guide.md").write_text(
+            "# Guide\n\nThe colour of each pet changes with its behaviour. The catalogue of moods is organised by colour, and the "
+            "favourite pet sits in the centre. Every diff is checked before the webhook fires, and the cat gets the zoomies.\n\n"
+            "Open the repo in Visual Studio Code, or in VS Code Insiders. Servers: Django, Flask and uvicorn on port 8000.\n\n"
+            "| Problem | Fix |\n|---|---|\n| `'git'` is not recognized | Open a new PowerShell window. |\n\n"
+            "**high** means it is almost certainly a real secret. **check** means it might be harmless, so take a look.\n",
+            encoding="utf-8")
+        got = scan(gg)
+        lk = [k for k in kinds("missing-file") if "icon.png" in k[3]]
+        check("./icon.png served from the Vite public folder (publicDir) is not a missing file", not lk, str(lk))
+        tm = kinds("terminology")
+        check("code after a /regex\\// is not a comment: `url` there is not changed to `URL`",
+              not [k for k in tm if "'url'" in k[3] and "index.ts" in (k[1] or "")], str(tm))
+        check("\"Visual Studio Code\" (the full official name) is not changed to VS Code", not [k for k in tm if "Visual Studio Code" in k[3]], str(tm))
+        check("\"Sniffing api (3/12)\" quoted in a comment is left as written", not [k for k in tm if "'api'" in k[3]], str(tm))
+        check("the Windows error text \"is not recognized\" keeps its spelling", not [k for k in tm if "recognized" in k[3]], str(tm))
+        sp = [k[3] for k in kinds("spelling")]
+        check("nsis, Blit, zoomies, uvicorn, diff and webhook are not spelling mistakes", not sp, str(sp))
+        check("'centred' in a British-English project is not a spelling mistake", not [x for x in sp if "centred" in x], str(sp))
+        check("a **bold** label starting with a small letter is not a missing capital", not kinds("lowercase-sentence-start"),
+              str(kinds("lowercase-sentence-start")))
+        check("a postinstall script inside an installed package (node_modules/electron) is not a missing file", not kinds("json-missing-file"),
+              str(kinds("json-missing-file")))
+        check("a fetch wrapper (=> net.fetch(...)) whose caller catches errors is not unhandled", not kinds("no-error-handling"),
+              str(kinds("no-error-handling")))
+        check("a localhost address written only in a comment is not left in the code", not kinds("localhost-left"), str(kinds("localhost-left")))
+        uf = [k for k in kinds("unused-file") if "eyes_" in (k[1] or "") or "env.d.ts" in (k[1] or "")]
+        check("pictures loaded by a built name (eyes_${mood}.png) and env.d.ts are not unused", not uf, str(uf))
+        tl = [k for k in kinds("leak") if "setInterval" in k[3]]
+        check("a page-long clock and an interval stopped with clearTimeout are not leaks", not tl, str(tl))
+        check("innerHTML with only fixed text (CHECK, 'Done', a ? 'x' : 'y') is not an injection point", not kinds("sec-xss"), str(kinds("sec-xss")))
+        check("an Electron window does not need a phone viewport tag", not kinds("html-no-viewport"), str(kinds("html-no-viewport")))
+
+        print("Case: the same shapes, but real problems")
+        gx = tmp / "gremlin-real"
+        for d in ("src", "assets"):
+            (gx / d).mkdir(parents=True)
+        (gx / "package.json").write_text(json.dumps({
+            "name": "gremlin-real", "version": "1.0.0",
+            "scripts": {"postinstall": "node node_modules/left-pad/install.js"},
+            "devDependencies": {"vite": "^8.0.0"}}, indent=2), encoding="utf-8")
+        (gx / "vite.config.ts").write_text("import { defineConfig } from 'vite'\nexport default defineConfig({ publicDir: 'assets' })\n", encoding="utf-8")
+        (gx / "assets" / "orphan.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"1" * 64)
+        (gx / "index.html").write_text(
+            "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Shop</title></head>\n<body>\n"
+            "<img src=\"./ghost.png\" alt=\"\">\n<div id=\"n\"></div>\n<script type=\"module\" src=\"./src/app.js\"></script>\n</body>\n</html>\n",
+            encoding="utf-8")
+        (gx / "src" / "app.js").write_text(
+            "// open the url in a new tab when the user clicks; the api answers with JSON\n"
+            "export function show(user) {\n  document.getElementById('n').innerHTML = `<b>${user.name}</b>`\n}\n"
+            "net.fetch('https://api.example.org/items').then((r) => r.json()).then(show)\n"
+            "fetch('http://localhost:3000/items').then((r) => r.json()).then(show)\n"
+            "export function Clock() {\n  useEffect(() => {\n    setInterval(() => show({ name: 'x' }), 1000)\n  }, [])\n}\n",
+            encoding="utf-8")
+        (gx / "notes.md").write_text("# Notes\n\nThe pixles are centred on the grid. Open the project in vscode to edit it.\n", encoding="utf-8")
+        got = scan(gx)
+        check("a picture that is in neither the page folder nor the public folder is still missing",
+              any("ghost.png" in k[3] for k in kinds("missing-file")), str(kinds("missing-file")))
+        tm = kinds("terminology")
+        check("'url' and 'api' in a real comment are still corrected", any("'url'" in k[3] for k in tm) and any("'api'" in k[3] for k in tm), str(tm))
+        check("'vscode' is still corrected to VS Code", any("vscode" in k[3] for k in tm), str(tm))
+        check("a real typo (pixles) is still found", any("pixles" in k[3] for k in kinds("spelling")), str(kinds("spelling")))
+        check("a postinstall script inside a package that is NOT installed is still missing", bool(kinds("json-missing-file")),
+              str(kinds("json-missing-file")))
+        check("net.fetch(...) with no error handling is still found", bool(kinds("no-error-handling")), str(kinds("no-error-handling")))
+        check("localhost in real code is still found", bool(kinds("localhost-left")), str(kinds("localhost-left")))
+        check("a picture nothing loads is still unused", any("orphan.png" in (k[1] or "") for k in kinds("unused-file")), str(kinds("unused-file")))
+        check("setInterval inside a component (useEffect) with no clean-up is still a leak",
+              any("setInterval" in k[3] for k in kinds("leak", "effect-no-cleanup", "react-effect")) or
+              any("interval" in (e.get("what") or "").lower() for e in got if e.get("tool") == "insights"),
+              str([k for k in kinds("leak")]))
+        check("innerHTML with a user's name is still an injection point", bool(kinds("sec-xss")), str(kinds("sec-xss")))
+        check("a web page without a viewport tag is still found", bool(kinds("html-no-viewport")), str(kinds("html-no-viewport")))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("\nREGRESSION TEST: %d passed, %d failed" % (len(OK), len(BAD)))
