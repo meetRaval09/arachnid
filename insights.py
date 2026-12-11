@@ -38,7 +38,7 @@ MAX_TEXT = 1_500_000
 
 FAMILY = {"py": "py", "js": "js", "jsx": "js", "mjs": "js", "cjs": "js", "ts": "js", "tsx": "js", "vue": "js", "svelte": "js",
           "java": "java", "kt": "kotlin", "kts": "kotlin", "scala": "java", "cs": "cs", "go": "go", "rs": "rust",
-          "php": "php", "rb": "ruby", "swift": "swift", "c": "c", "h": "c", "cpp": "c", "cc": "c", "hpp": "c", "cxx": "c",
+          "php": "php", "rb": "ruby", "swift": "swift", "c": "c", "h": "c", "cpp": "c", "cc": "c", "hpp": "c", "cxx": "c", "ino": "c",
           "dart": "java", "lua": "lua", "sh": "sh", "pl": "perl", "r": "r", "m": "c"}
 CODE_EXT = set(FAMILY)
 TEXT_EXT = CODE_EXT | {"html", "htm", "css", "scss", "less", "json", "md", "txt", "yml", "yaml", "toml", "xml", "cfg", "ini",
@@ -403,6 +403,13 @@ def _package_entries(proj):
     return entries
 
 
+# functions a microcontroller or its HAL calls by name: interrupt handlers, HAL callbacks, the Arduino / ESP-IDF entry points,
+# the C library hooks printf uses (_write), FreeRTOS hooks
+HW_CALLED = re.compile(r"_IRQHandler$|_Handler$|^HAL_\w+(?:Callback|MspInit|MspDeInit)$|^HAL_MspInit$|^(?:setup|loop|app_main|"
+                       r"serialEvent\d?|SystemInit|SystemCoreClockUpdate)$|^vApplication\w+Hook$|^_(?:write|read|sbrk|close|lseek|fstat|"
+                       r"isatty|getpid|kill|exit)$|^__io_putchar$|^fputc$")
+
+
 def dead_code(proj):
     out = []
     entries = _package_entries(proj)
@@ -423,6 +430,8 @@ def dead_code(proj):
                     continue
                 if proj.tokens[name] != 1:
                     continue
+                if HW_CALLED.search(name):
+                    continue                                       # called by the chip or the HAL library by name, not by your code
                 if fam == "js" and re.search(r"(?:\breturn|[=:(,?]|=>)\s*(?:async\s+)?$", text[max(0, m.start() - 40):m.start()]) \
                         and re.match(r"(?:async\s+)?function\b", text[m.start():m.start() + 20]):
                     continue                                       # a named function expression: it is used right there
@@ -502,6 +511,8 @@ def unreachable(proj):
                 if ts.startswith(("//", "#", "/*", "*", "--")) and not ts.startswith("#include"):
                     continue
                 tin = t[:len(t) - len(t.lstrip())]
+                if ts == "break;":
+                    break                                         # `return; break;` in a switch case: a harmless habit, nothing lost
                 if tin == indent and not ts.startswith(CLOSERS) and not re.match(r"[\w$]+\s*:\s*$", ts) \
                         and not (fam == "js" and TERM.match(s) and s.startswith("break")):
                     out.append(finding("dead-code", "medium", rel, j + 1,
@@ -561,8 +572,8 @@ def unreferenced_files(proj):
             continue                              # pages are reached by URL, not by name from another file
         if base.endswith(".d.ts"):
             continue                              # TypeScript reads type files (env.d.ts) by itself, through tsconfig
-        if x in ("c", "cc", "cpp", "cxx", "m", "mm"):
-            continue                              # C/C++ source files are reached by the build (make, CMake globs), not by name
+        if x in ("c", "cc", "cpp", "cxx", "m", "mm", "ino"):
+            continue                              # C/C++ source files and Arduino sketches are reached by the build, not by name
         refs = (names_in.get(base, set()) | names_in.get(stem, set())) - {rel}
         if refs:
             continue

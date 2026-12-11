@@ -941,6 +941,76 @@ def main():
               str([k for k in kinds("leak")]))
         check("innerHTML with a user's name is still an injection point", bool(kinds("sec-xss")), str(kinds("sec-xss")))
         check("a web page without a viewport tag is still found", bool(kinds("html-no-viewport")), str(kinds("html-no-viewport")))
+
+        print("Case: real Arduino / ESP32 / STM32 code (OneButton, ESP8266 + ESP32 examples, PubSubClient, Mastering STM32, stm32-usart-uart-dma)")
+        em = tmp / "embedded-real"
+        for d in ("button", "lowpower", "wdt", "mqtt", "nucleo/src", "nucleo/system/src/stm32f4xx", "rtos/src"):
+            (em / d).mkdir(parents=True)
+        (em / "button" / "button.ino").write_text(
+            "#include <OneButton.h>\nOneButton button(A1, true);\n#if defined(ARDUINO_AVR_UNO)\nvoid checkTicks() {\n  button.tick();\n}\n"
+            "#elif defined(ESP32)\nvoid IRAM_ATTR checkTicks() {\n  button.tick();\n}\n#endif\n"
+            "void setup() {\n  attachInterrupt(digitalPinToInterrupt(A1), checkTicks, CHANGE);\n}\nvoid loop() {\n  button.tick();\n}\n", encoding="utf-8")
+        (em / "lowpower" / "lowpower.ino").write_text(
+            "#include <ESP8266WiFi.h>\nconst int WAKE_UP_PIN = 0;\nvoid setup() {\n  Serial.begin(115200);\n  pinMode(WAKE_UP_PIN, INPUT_PULLUP);\n"
+            "  while (!digitalRead(WAKE_UP_PIN));\n  while (Serial.read() == -1);\n  while (0 <= Serial.read());\n  WiFi.begin(\"SSID\", \"passpasspass\");\n}\n"
+            "void loop() {\n  switch (WiFi.status()) {\n    case WL_CONNECTED:\n      return;\n      break;\n    default:\n      delay(10);\n  }\n}\n", encoding="utf-8")
+        (em / "wdt" / "wdt.ino").write_text(
+            "#include \"esp_task_wdt.h\"\nvoid setup() {\n  esp_task_wdt_add(NULL);\n}\nvoid loop() {\n"
+            "  // enable esp_task_wdt_reset() below to stop the watchdog reset this demo shows\n  //esp_task_wdt_reset();\n  delay(1000);\n}\n",
+            encoding="utf-8")
+        (em / "mqtt" / "mqtt.ino").write_text(
+            "#include <PubSubClient.h>\n#include <Ethernet.h>\nEthernetClient eth;\nPubSubClient client(eth);\nvoid setup() {\n"
+            "  if (client.connect(\"arduinoClient\", \"testuser\", \"testpass\")) client.publish(\"outTopic\", \"hello\");\n}\n"
+            "void loop() {\n  client.loop();\n}\n", encoding="utf-8")
+        (em / "nucleo" / "src" / "main.c").write_text(
+            "#include \"stm32f4xx_hal.h\"\nUART_HandleTypeDef huart2;\nvolatile uint8_t UartReady = 0;\nchar readBuf[1];\n"
+            "int8_t readUserInput(void) {\n  if (UartReady) {\n    UartReady = 0;\n    HAL_UART_Receive_IT(&huart2, (uint8_t *)readBuf, 1);\n"
+            "    return readBuf[0];\n  }\n  return -1;\n}\nint main(void) {\n  HAL_Init();\n  __HAL_RCC_GPIOC_CLK_ENABLE();\n"
+            "  HAL_UART_Receive_IT(&huart2, (uint8_t *)readBuf, 1);\n  while (1) {\n    while (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_SET);\n"
+            "    readUserInput();\n  }\n}\nvoid HAL_UART_RxCpltCallback(UART_HandleTypeDef *h) {\n  UartReady = 1;\n}\n", encoding="utf-8")
+        (em / "nucleo" / "system" / "src" / "stm32f4xx" / "stm32f4xx_hal_uart.c").write_text(
+            "#include \"stm32f4xx_hal.h\"\n__weak void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)\n{\n  UNUSED(huart);\n}\n"
+            "HAL_StatusTypeDef wait(uint32_t timeout) {\n  while (HAL_GetTick() >= timeout) {}\n  return HAL_OK;\n}\n", encoding="utf-8")
+        (em / "rtos" / "src" / "stm32f4xx_it.c").write_text(
+            "/* USER CODE BEGIN Header */\n/* USER CODE END Header */\n#include \"main.h\"\nvoid SysTick_Handler(void) {\n"
+            "    extern void xPortSysTickHandler(void);\n    xPortSysTickHandler();\n}\n/* USER CODE BEGIN 1 */\n/* USER CODE END 1 */\n", encoding="utf-8")
+        got = scan(em)
+        emb = [(e.get("kind"), e.get("file"), e.get("line")) for e in got if (e.get("kind") or "").startswith("emb-")]
+        check("an interrupt function inside an #if for an AVR board does not need IRAM_ATTR", not [k for k in emb if k[0] == "emb-isr-no-iram"], str(emb))
+        check("waiting for a wake-up button or for typed Serial text is not a hang", not [k for k in emb if k[0] == "emb-wait-forever"], str(emb))
+        check("placeholder passwords (passpasspass, testpass) are not real passwords", not [k for k in emb if k[0] == "emb-wifi-password"], str(emb))
+        check("a watchdog-reset demo (the feed call left in a comment) is on purpose", not [k for k in emb if k[0] == "emb-watchdog-not-fed"], str(emb))
+        check("a UART receive started again from the main loop (after the callback's flag) is fine",
+              not [k for k in emb if k[0] == "emb-uart-not-rearmed"], str(emb))
+        check("ST's own HAL library files (stm32f4xx_hal_uart.c) are not checked as the project's code",
+              not [k for k in emb if "_hal_" in (k[1] or "")], str(emb))
+        check("USER CODE markers in a project with no .ioc file are only leftovers", not [k for k in emb if k[0] == "emb-cubemx-outside-user-code"], str(emb))
+        dc = [(e.get("file"), e.get("line")) for e in got if e.get("kind") == "dead-code" and (e.get("file") or "").endswith(".ino")]
+        check("`return; break;` in a switch case is not reported as dead code", not dc, str(dc))
+        hw = [(e.get("file"), e.get("what")) for e in got if e.get("kind") == "dead-code" and ("Handler" in (e.get("what") or "") or "Callback" in (e.get("what") or ""))]
+        check("interrupt handlers and HAL callbacks are not 'never used' (the chip calls them)", not hw, str(hw))
+
+        print("Case: the same shapes, but real problems")
+        ex = tmp / "embedded-real-bugs"
+        for d in ("esp", "cube/Core/Src"):
+            (ex / d).mkdir(parents=True)
+        (ex / "esp" / "esp.ino").write_text(
+            "#include <WiFi.h>\nvolatile int hits = 0;\nvoid onPulse() {\n  hits++;\n}\nvoid setup() {\n  attachInterrupt(4, onPulse, RISING);\n"
+            "  WiFi.begin(\"HomeNet\", \"sunflower2024\");\n  esp_task_wdt_add(NULL);\n}\nvoid loop() {\n  delay(10);\n}\n", encoding="utf-8")
+        (ex / "cube" / "cube.ioc").write_text("#MicroXplorer Configuration settings - do not modify\nMcu.Family=STM32F4\n", encoding="utf-8")
+        (ex / "cube" / "Core" / "Src" / "main.c").write_text(
+            "/* USER CODE BEGIN Header */\n/* USER CODE END Header */\n#include \"main.h\"\nUART_HandleTypeDef huart2;\n/* USER CODE BEGIN PV */\n"
+            "uint8_t rx;\n/* USER CODE END PV */\nint main(void)\n{\n  HAL_Init();\n  /* USER CODE BEGIN 2 */\n  HAL_UART_Receive_IT(&huart2, &rx, 1);\n"
+            "  /* USER CODE END 2 */\n  /* USER CODE BEGIN WHILE */\n  while (1)\n  {\n    /* USER CODE END WHILE */\n    /* USER CODE BEGIN 3 */\n"
+            "    /* USER CODE END 3 */\n  }\n}\n/* USER CODE BEGIN 4 */\nvoid HAL_UART_RxCpltCallback(UART_HandleTypeDef *h)\n{\n  rx = 0;\n}\n"
+            "/* USER CODE END 4 */\nvoid SysTick_Handler(void)\n{\n  extern void xPortSysTickHandler(void);\n  xPortSysTickHandler();\n}\n", encoding="utf-8")
+        got = scan(ex)
+        emb = [(e.get("kind"), e.get("file"), e.get("line")) for e in got if (e.get("kind") or "").startswith("emb-")]
+        check("an ESP32 interrupt without IRAM_ATTR is still found", any(k[0] == "emb-isr-no-iram" for k in emb), str(emb))
+        check("a real Wi-Fi password is still found", any(k[0] == "emb-wifi-password" for k in emb), str(emb))
+        check("a watchdog that is really never fed is still found", any(k[0] == "emb-watchdog-not-fed" for k in emb), str(emb))
+        check("a UART receive started only once, never again, is still found", any(k[0] == "emb-uart-not-rearmed" for k in emb), str(emb))
+        check("code outside USER CODE in a project that has its .ioc is still found", any(k[0] == "emb-cubemx-outside-user-code" for k in emb), str(emb))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("\nREGRESSION TEST: %d passed, %d failed" % (len(OK), len(BAD)))

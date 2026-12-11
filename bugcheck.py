@@ -314,6 +314,83 @@ RULES = {
                               "another header includes this one, so any file that includes both gets its struct / typedef twice and "
                               "stops compiling - one #include away from breaking",
                               "wrap the whole header in `#ifndef NAME_H` / `#define NAME_H` ... `#endif` (or add `#pragma once` at the top)"),
+    "emb-missing-volatile": ("decision", "a variable shared with an interrupt but not volatile",
+                             "the compiler may keep a copy of it in a register, so the main loop goes on reading the old value and "
+                             "never sees what the interrupt changed",
+                             "declare it `volatile`: `volatile bool pressed = false;`"),
+    "emb-slow-isr": ("decision", "slow work inside an interrupt",
+                     "while an interrupt runs, everything else waits: delay() never ends there (its clock is stopped), Serial can "
+                     "lock up, and malloc / String can break the heap that the main code is using",
+                     "only set a flag or save a value in the interrupt, and do the printing / waiting / memory work in loop()"),
+    "emb-torn-read": ("decision", "a shared value read in two halves",
+                      "this chip moves only one byte at a time, so the interrupt can change the value between the halves - you "
+                      "get a mix of the old and new number (a rare, random glitch)",
+                      "copy it with interrupts paused: `noInterrupts(); unsigned long c = count; interrupts();` (or ATOMIC_BLOCK)"),
+    "emb-millis-overflow": ("decision", "a timer check that breaks after 49 days",
+                            "millis() (and HAL_GetTick() on an STM32) counts up to 4,294,967,295 and then starts again at 0; "
+                            "`millis() > start + 1000` is then "
+                            "wrong for a while, so the device stops (or never stops) doing things on time",
+                            "always compare the time that passed: `if (millis() - start >= 1000)`"),
+    "emb-millis-type": ("decision", "the time stored in a too-small variable",
+                        "millis() gives an unsigned long; putting it into an int, long or float makes it overflow (or lose "
+                        "precision) much sooner, and time checks start failing",
+                        "store times in `unsigned long` (or uint32_t)"),
+    "emb-wait-forever": ("decision", "waiting forever for a pin, a sensor or a flag",
+                         "if the button, sensor, network or interrupt never answers (a loose wire, a dead part), the device "
+                         "hangs on this line and never recovers",
+                         "add a time limit: `unsigned long t = millis(); while (!ready && millis() - t < 500) {}` and handle the failure"),
+    "emb-string-in-loop": ("decision", "a String built again and again in loop()",
+                           "each String + or new String asks for heap memory; on a 2 KB board the free memory slowly breaks into "
+                           "small pieces, and after hours or days the board crashes or resets",
+                           "use a fixed char buffer and snprintf(), or call `.reserve()` once in setup()"),
+    "emb-heap-in-loop": ("idea", "heap memory asked for on every turn of loop()",
+                         "String building, malloc or new in loop() runs thousands of times a second; over days the free memory can "
+                         "break into pieces even on bigger boards",
+                         "reuse one buffer made in setup(), or use a fixed char array and snprintf()"),
+    "emb-int-overflow": ("decision", "a number too big for an int on this board",
+                         "on an Uno (and other 8-bit boards) an int holds only up to 32,767, and `60 * 1000` is worked out as an int "
+                         "before it is stored - it becomes -5,536, so the timing is wrong",
+                         "mark one number as long: `60 * 1000UL` (or `60000UL`)"),
+    "emb-interrupt-number": ("decision", "a pin number given where an interrupt number is expected",
+                             "attachInterrupt() takes the interrupt number, not the pin: on an Uno pin 2 is interrupt 0 and pin 3 is "
+                             "interrupt 1, so this watches the wrong pin (or none at all)",
+                             "write `attachInterrupt(digitalPinToInterrupt(pin), ...)`"),
+    "emb-isr-no-iram": ("decision", "an interrupt function that is not kept in fast memory",
+                        "on an ESP32 / ESP8266 the program normally runs from flash; while the flash is busy (Wi-Fi, saving "
+                        "settings) an interrupt outside IRAM cannot run and the board crashes and restarts",
+                        "mark the interrupt function `void IRAM_ATTR name()`"),
+    "emb-cubemx-outside-user-code": ("decision", "code written outside the USER CODE markers",
+                                     "STM32CubeMX rewrites this file every time you change a setting and press Generate Code; "
+                                     "everything outside `/* USER CODE BEGIN ... */` and `/* USER CODE END ... */` is deleted",
+                                     "move these lines between a USER CODE BEGIN / END pair"),
+    "emb-uart-not-rearmed": ("decision", "a UART receive that is started only once",
+                             "HAL_UART_Receive_IT() listens for one message only; the callback runs, and if it does not start the "
+                             "receive again, every byte after the first message is lost",
+                             "call HAL_UART_Receive_IT(...) again at the end of HAL_UART_RxCpltCallback()"),
+    "emb-dma-stack-buffer": ("decision", "a buffer that disappears while it is still being sent",
+                             "_IT and _DMA calls return at once and keep sending (or filling) the buffer in the background; this "
+                             "buffer lives inside the function, so it is gone - and reused - the moment the function returns",
+                             "make the buffer `static` or global, or use the blocking call without _IT / _DMA"),
+    "emb-gpio-no-clock": ("decision", "a GPIO port used with its clock switched off",
+                          "every STM32 port starts with its clock off; until __HAL_RCC_GPIOx_CLK_ENABLE() runs, HAL_GPIO_Init() "
+                          "does nothing and the pin never changes",
+                          "call __HAL_RCC_GPIOx_CLK_ENABLE() (x = the port letter) before HAL_GPIO_Init()"),
+    "emb-watchdog-not-fed": ("decision", "a watchdog that is started but never fed",
+                             "a watchdog restarts the chip unless the program 'feeds' it in time; nothing here ever feeds it, so "
+                             "the board restarts again and again",
+                             "call HAL_IWDG_Refresh() / wdt_reset() / esp_task_wdt_reset() in the main loop"),
+    "emb-wifi-wait": ("idea", "waiting for Wi-Fi with no time limit",
+                      "if the router is off or the password changed, the device waits here forever; that is fine when it can do "
+                      "nothing without the network, but any sensor, relay or display it also runs stops until the network is back",
+                      "give up after a while: `unsigned long t = millis(); while (WiFi.status() != WL_CONNECTED && millis() - t < "
+                      "15000) delay(500);` and carry on offline (or restart)"),
+    "emb-wifi-password": ("decision", "a Wi-Fi or MQTT password written in the code",
+                          "anyone who can see the code (a public GitHub repo, a shared zip) can join your network or your broker",
+                          "move it to a secrets file that is not uploaded (arduino_secrets.h listed in .gitignore)"),
+    "emb-mqtt-no-loop": ("decision", "an MQTT client that is never given time to run",
+                         "the client only reads messages and answers the broker's 'are you there?' while its loop() / poll() runs; "
+                         "without it, nothing subscribed ever arrives and the broker drops the connection",
+                         "call `client.loop();` (PubSubClient) or `mqttClient.poll();` (ArduinoMqttClient) in loop()"),
     "c-fallthrough-maybe": ("idea", "a switch case that runs into the next one",
                             "there is no `break` at the end of this case, so the next case's lines run too; that can be meant, but then "
                             "C programmers mark it so readers (and the compiler) know",
@@ -4192,6 +4269,543 @@ def c_include_guards(texts):
     return out
 
 
+# =================================================================================================== C on microcontrollers
+EMB_MARK = re.compile(r"#\s*include\s*[<\"](?:Arduino\.h|avr/|util/atomic|esp_|freertos/|stm32|WiFi\.h|Wire\.h|SPI\.h)|"
+                      r"\b(?:attachInterrupt|IRAM_ATTR|pinMode|digitalWrite|digitalRead|noInterrupts|ATOMIC_BLOCK|xTaskCreate|"
+                      r"\w+_IRQHandler|HAL_\w+Callback|HAL_Init|HAL_GPIO_Init|HAL_IWDG_Init|wdt_enable|PubSubClient|MqttClient|HAL_GetTick|HAL_Delay|"
+                      r"HAL_(?:UART|USART|I2C|SPI|GPIO|TIM|ADC|DMA)_\w+)\b|"
+                      r"\bISR\s*\(|USER CODE BEGIN|\bWiFi\s*\.\s*begin\s*\(")
+EMB_WIDE = re.compile(r"#\s*include\s*[<\"](?:esp_|ESP8266\w*\.h|ESP32\w*\.h|freertos/|WiFi\w*\.h|stm32|Zigbee|BLE\w*\.h|RMaker|BluetoothSerial|HTTPClient|"
+                      r"WebServer|ETH\.h|PPP\.h|Matter|OpenThread|Preferences\.h|SPIFFS|LittleFS|USB\.h|mbed|pico/|hardware/|driver/|"
+                      r"Console\.h|Network\w*\.h)|\b(?:ESP_OK|esp_err_t)\b|"
+                      r"\b(?:IRAM_ATTR|ESP32|ESP8266|xTaskCreate|portENTER_CRITICAL|__disable_irq|HAL_\w+|"
+                      r"ARDUINO_ARCH_(?:ESP|SAMD|RP2040|STM32|MBED)\w*)\b|\bSerial\d?\s*\.\s*printf\s*\(")   # Serial.printf: 32-bit cores only
+WIFI_COND = re.compile(r"WiFi\s*\.\s*status\s*\(|!\s*\w+\s*\.\s*connected\s*\(|WiFi\s*\.\s*isConnected\s*\(")
+# the chip maker's own driver library (stm32f4xx_hal_uart.c, stm32l4xx_ll_gpio.c, ...): not the project's code
+VENDOR_HAL = re.compile(r"(?i)(?:^|/)stm32\w*_(?:hal|ll)(?:_\w+)?\.[ch]$|(?:^|/)(?:Drivers|CMSIS)/")
+ESP_MARK = re.compile(r"\b(?:IRAM_ATTR|ICACHE_RAM_ATTR|ESP32|ESP8266|hw_timer_t|timerBegin|gpio_isr_handler_add|ARDUINO_ARCH_ESP\w*)\b|"
+                      r"#\s*include\s*[<\"](?:esp_|ESP8266\w*\.h|ESP32\w*\.h|WiFi\.h)|\bESP\s*\.\s*\w+\s*\(")
+EMB_BYTE_TYPES = re.compile(r"^(?:bool|boolean|char|byte|uint8_t|int8_t|unsigned char|signed char|u8|s8|uint8|int8|U8|S8|BYTE|UCHAR|u_char)$")
+EMB_WIDE64 = re.compile(r"^(?:long long|unsigned long long|uint64_t|int64_t|double|long double)$")
+EMB_SLOW = re.compile(r"(?<![\w.>])(String)\s+[A-Za-z_]\w*\s*[=(;]|(?<![\w.>])(delay|vTaskDelay|HAL_Delay|osDelay|HAL_(?:UART|USART|I2C|SPI)_(?:Transmit|Receive|TransmitReceive|Master_Transmit|Master_Receive|Mem_Read|Mem_Write)|"
+                      r"Serial\d?\s*\.\s*(?:print|println|printf|write|flush|begin|read\w*|parse\w*)|printf|sprintf|"
+                      r"snprintf|puts|malloc|calloc|realloc|free|Wire\s*\.\s*\w+|SD\s*\.\s*\w+|WiFi\s*\.\s*\w+|String|"
+                      r"\w*[Ff]ile\s*\.\s*(?:print|write|read)\w*)\s*\(|(?<![\w.>])(new)\s+[A-Za-z_]")
+EMB_CRIT_ON = re.compile(r"(?<![\w.>])(?:noInterrupts|cli|__disable_irq|portDISABLE_INTERRUPTS|taskDISABLE_INTERRUPTS)\s*\(\s*\)|"
+                         r"(?<![\w.>])(?:portENTER_CRITICAL\w*|taskENTER_CRITICAL\w*|vPortEnterCritical)\s*\(")
+EMB_CRIT_OFF = re.compile(r"(?<![\w.>])(?:interrupts|sei|__enable_irq|portENABLE_INTERRUPTS|taskENABLE_INTERRUPTS)\s*\(\s*\)|"
+                          r"(?<![\w.>])(?:portEXIT_CRITICAL\w*|taskEXIT_CRITICAL\w*|vPortExitCritical)\s*\(")
+
+
+def _emb_globals(top):
+    """name -> (qualifiers + type text, base type, declaration offset) for variables declared outside functions."""
+    out = {}
+    for m in re.finditer(r"(?m)^[ \t]*((?:(?:static|volatile|const|extern|unsigned|signed|long|short|struct|DRAM_ATTR|RTC_DATA_ATTR)\s+)*)"
+                         r"([A-Za-z_]\w*(?:\s*<[^;<>]*>)?)\s+(?![=,\[])([^;(){}]+);", top):
+        quals, tp, rest = m.group(1), m.group(2), m.group(3)
+        if tp in ("return", "typedef", "using", "namespace", "class", "enum", "union", "else", "goto") or "typedef" in quals:
+            continue
+        base = re.sub(r"\s+", " ", (quals.replace("static", "").replace("volatile", "").replace("const", "").replace("extern", "")
+                                    .replace("DRAM_ATTR", "").replace("RTC_DATA_ATTR", "") + " " + tp)).strip()
+        for part in re.split(r",(?![^()]*\))", rest):
+            dm = re.match(r"\s*(\**)\s*(?:volatile\s+)?([A-Za-z_]\w*)\s*(\[[^\]]*\])?\s*(?:=.*)?$", part, re.S)
+            if dm:
+                out[dm.group(2)] = (quals + tp + (" volatile" if re.search(r"\*\s*volatile", part) else ""), base if not dm.group(1)
+                                    else base + " *", m.start(2), bool(dm.group(3)))
+    return out
+
+
+def _emb_isrs(s, text, funcs):
+    """Names of the functions that run as interrupt handlers."""
+    names = set()
+    for m in re.finditer(r"(?<![\w.>])(?:attachInterrupt|attachInterruptArg)\s*\(", s):
+        args = _c_args(s, m.end() - 1)
+        if len(args) >= 2:
+            names.add(s[args[1][0]:args[1][1]].strip().lstrip("&").strip())
+    for m in re.finditer(r"(?<![\w.>])(?:timerAttachInterrupt|gpio_isr_handler_add|esp_intr_alloc|attachInterruptVector)\s*\(", s):
+        for x, y in _c_args(s, m.end() - 1)[1:]:
+            names.add(s[x:y].strip().lstrip("&").strip())
+    out = set()
+    for fname, params, b0, b1 in funcs:
+        hdr = s[max(s.rfind(";", 0, b0), s.rfind("}", 0, b0), 0):b0]
+        iram = re.search(r"\bIRAM_ATTR\b", hdr) and re.search(r"(?i)isr|irq|interrupt|^on[A-Z]|handler", fname)
+        if fname in ("ISR", "SIGNAL", "INTERRUPT_HANDLER") or fname in names or iram or re.search(r"__attribute__\s*\(\(\s*interrupt", hdr) \
+                or re.search(r"_IRQHandler$|^HAL_\w+Callback$", fname):
+            out.add((fname, b0))
+    return out
+
+
+def _emb_access(s, b0, b1, name):
+    """[(position, is_write)] of every use of a global inside one function body."""
+    out = []
+    for m in re.finditer(r"(?<![\w.>])%s\b" % re.escape(name), s[b0:b1]):
+        i, j = b0 + m.start(), b0 + m.end()
+        after = s[j:j + 4]
+        while after[:1] == "[":
+            j = _match_close(s, j) + 1
+            after = s[j:j + 4]
+        after = s[j:j + 40].lstrip()
+        before = s[max(b0, i - 3):i].rstrip()
+        w = bool(re.match(r"(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--", after)) or before.endswith(("++", "--"))
+        out.append((i, w))
+    return out
+
+
+def _non_esp_branch(text, line_no):
+    """Is this line inside an #if / #elif branch written for a non-ESP board (AVR, SAMD, nRF, RP2040, STM32)?"""
+    depth, lines = 0, text.split("\n")[:max(0, line_no - 1)]
+    for ln in reversed(lines):
+        t = ln.strip()
+        if re.match(r"#\s*endif\b", t):
+            depth += 1
+        elif re.match(r"#\s*if", t):
+            if depth == 0:
+                return bool(re.search(r"AVR|SAMD|NRF|RP2040|STM32|TEENSY|MEGA", t)) and not re.search(r"ESP", t)
+            depth -= 1
+        elif re.match(r"#\s*(?:elif|else)\b", t) and depth == 0:
+            return bool(re.search(r"AVR|SAMD|NRF|RP2040|STM32|TEENSY|MEGA", t)) and not re.search(r"ESP", t)
+    return False
+
+
+def check_embedded(rel, text, ioc_dirs=()):
+    out = []
+    s = _c_strip(text)
+    funcs = _c_functions(s)
+    wide = bool(EMB_WIDE.search(text))
+    top = list(s)
+    for _, _, f0, f1 in funcs:
+        top[f0:f1 + 1] = [" "] * (f1 + 1 - f0)
+    glob = _emb_globals("".join(top))
+    isrs = _emb_isrs(s, text, funcs)
+    isr_b0 = {b0 for _, b0 in isrs}
+
+    def report(pos, kind, detail):
+        add(out, rel, _line(text, pos), kind, detail)
+    # 1 + 3 - variables shared between an interrupt and the rest of the program
+    for name, (decl, base, dpos, is_arr) in glob.items():
+        if re.search(r"\bconst\b|atomic|_Atomic", decl):
+            continue
+        isr_w, other = False, []
+        for fname, params, b0, b1 in funcs:
+            acc = _emb_access(s, b0, b1, name)
+            if not acc:
+                continue
+            if b0 in isr_b0:
+                isr_w = isr_w or any(w for _, w in acc)
+            else:
+                other.append((fname, b0, b1, acc))
+        if not isr_w or not other:
+            continue
+        if is_arr and not re.search(r"\bvolatile\b", decl):
+            continue                             # a ring buffer: the index must be volatile, the buffer need not be
+        if not re.search(r"\bvolatile\b", decl):
+            report(dpos, "emb-missing-volatile", "`%s` is changed inside an interrupt and read in %s(), but it is not `volatile`"
+                   % (name, other[0][0]))
+            continue
+        multi = (EMB_WIDE64.match(base) if wide else not EMB_BYTE_TYPES.match(base)) and not is_arr
+        if not multi:
+            continue
+        done = False
+        for fname, b0, b1, acc in other:
+            ons = [m.end() for m in EMB_CRIT_ON.finditer(s, b0, b1)]
+            offs = [m.start() for m in EMB_CRIT_OFF.finditer(s, b0, b1)]
+            spans = [(a, min([o for o in offs if o > a] or [b1])) for a in ons]
+            for am in re.finditer(r"\bATOMIC_BLOCK\s*\(", s[b0:b1]):
+                k = _match_close(s, b0 + am.end() - 1) + 1
+                while k < b1 and s[k].isspace():
+                    k += 1
+                if s[k] == "{":
+                    spans.append((k, _match_close(s, k)))
+            start_ok = b1
+            if fname == "setup":                 # before the interrupt is switched on, nothing can interrupt the read
+                am = re.search(r"\b(?:attachInterrupt\w*|sei|interrupts|timerAlarmEnable|timerStart|gpio_isr_handler_add)\s*\(", s[b0:b1])
+                start_ok = b0 + am.start() if am else b1
+            for pos, w in acc:
+                if fname == "setup" and pos < start_ok:
+                    continue
+                if any(a <= pos <= b for a, b in spans):
+                    continue
+                report(pos, "emb-torn-read", "`%s` (%s) is %s here while the interrupt can change it halfway: the %s is not one step on this "
+                       "chip" % (name, base, "written" if w else "read", "change" if w else "read"))
+                done = True
+                break
+            if done:
+                break
+    # 2 - slow or unsafe work inside an interrupt
+    bodies = {fname: (b0, b1) for fname, params, b0, b1 in funcs if b0 not in isr_b0}
+    for fname, params, b0, b1 in funcs:
+        if b0 not in isr_b0:
+            continue
+        shown = set()
+        for m in EMB_SLOW.finditer(s, b0, b1):
+            call = re.sub(r"\s+", "", m.group(1) or m.group(2) or m.group(3))
+            if call in shown:
+                continue
+            shown.add(call)
+            report(m.start(), "emb-slow-isr", "`%s%s` inside the interrupt %s()" % (call, "" if call == "new" else "()", fname if fname != "ISR"
+                                                                                          else "ISR(" + params.strip() + ")"))
+        for cm in re.finditer(r"(?<![\w.>])([A-Za-z_]\w*)\s*\(", s[b0:b1]):
+            h = cm.group(1)
+            if h in bodies and h not in C_CTRL and h not in shown:
+                hm = EMB_SLOW.search(s, bodies[h][0], bodies[h][1])
+                if hm:
+                    shown.add(h)
+                    report(b0 + cm.start(), "emb-slow-isr", "`%s()` is called inside the interrupt, and it uses `%s`"
+                           % (h, re.sub(r"\s+", "", hm.group(1) or hm.group(2) or hm.group(3))))
+    # 4 - millis() / micros() checks that break when the counter rolls over
+    clock = r"(?:millis|micros|HAL_GetTick)\s*\(\s*\)"
+    for fname, params, b0, b1 in funcs:
+        body = s[b0:b1]
+        if not re.search(clock, body):
+            continue
+        targets = {m.group(1) for m in re.finditer(r"(?<![\w.>])([A-Za-z_]\w*)\s*=\s*%s\s*\+" % clock, body)}
+        hits = []
+        for cm in re.finditer(clock, body):      # look around each millis() / micros() call (linear, not a scan from every position)
+            after = re.match(r"\s*(>=|>|<=|<)(?![<>=])\s*([^;&|?)]{1,120})", body[cm.end():cm.end() + 130])
+            if after:
+                hits.append((cm.start(), cm.end() + after.end(), after.group(2)))
+                continue
+            before = re.search(r"([^;&|(?!]{1,120}?)\s*(>=|>|<=|<)\s*$", body[max(0, cm.start() - 130):cm.start()])
+            if before and not re.search(r"[<>]$", body[max(0, cm.start() - 130):cm.start()][:before.start(2)].rstrip()[-1:] or "x"):
+                hits.append((max(0, cm.start() - 130) + before.start(1), cm.end(), before.group(1)))
+        for start, end, other in hits:
+            other = other.strip()
+            m = type("M", (), {"start": lambda self, a=start: a, "end": lambda self, b=end: b})()
+            if "+" in _c_top_level(other) or re.fullmatch(r"[A-Za-z_]\w*", other) and other in targets:
+                shown = re.sub(r"\s+", " ", text[b0 + m.start():b0 + m.end()]).strip()[:50]
+                micro = "micros" in shown
+                clk = "micros()" if micro else "HAL_GetTick()" if "HAL_GetTick" in shown else "millis()"
+                report(b0 + m.start(), "emb-millis-overflow", "`%s` stops working when %s rolls over to 0 (after about %s); "
+                       "compare a difference instead" % (shown, clk, "71 minutes" if micro else "49 days"))
+    for m in re.finditer(r"(?<![\w.>])((?:unsigned\s+)?(?:int|long|short|int16_t|int32_t|float|double|word|uint16_t))\s+([A-Za-z_]\w*)\s*=\s*"
+                         r"(millis|micros)\s*\(", s):
+        tp = re.sub(r"\s+", " ", m.group(1))
+        if tp in ("unsigned long", "unsigned long int", "long", "int32_t") or (wide and tp in ("int", "unsigned int", "uint32_t")):
+            continue                             # 32 bits: millis() - start still gives the right answer when it wraps
+        span = "32 seconds" if (tp in ("int", "short", "int16_t") and not wide) else "65 seconds" if tp in ("unsigned int", "word", "uint16_t") \
+            else "24.8 days" if tp in ("long", "int32_t", "int") else "a few hours (and gets less exact)"
+        report(m.start(), "emb-millis-type", "`%s %s = %s()` - this type holds the time only for %s; use `unsigned long`" % (tp, m.group(2),
+                                                                                                                      m.group(3), span))
+    # 5 - waiting for the outside world with no way out
+    for fname, params, b0, b1 in funcs:
+        for m in re.finditer(r"(?<![\w.>])while\s*\(", s[b0:b1]):
+            o = b0 + m.end() - 1
+            c = _match_close(s, o)
+            cond = s[o + 1:c]
+            body = re.match(r"\s*(?:;|\{\s*\}|\{\s*(?:yield\s*\(\s*\)|delay\s*\(\s*\d+\s*\)|delayMicroseconds\s*\(\s*\d+\s*\)|"
+                            r"vTaskDelay\s*\([^)]*\))\s*;\s*\})", s[c + 1:c + 80])
+            if not body:
+                continue
+            k = b0 + m.start() - 1
+            while k > b0 and s[k].isspace():
+                k -= 1
+            if s[k] == "}" and _c_block_head(s, _c_match_open_brace(s, k), b0) == "do":
+                continue                         # the end of do { ... } while (x);
+            if re.fullmatch(r"\s*(?:1|true|!\s*Serial\d?)\s*", cond) or re.search(r"(?i)millis|micros|timeout|tries|retr|count|deadline|"
+                                                                               r"elapsed|Tick|--|\+\+", cond):
+                continue
+            if WIFI_COND.search(cond):
+                continue                         # waiting for the network: rule 12 (emb-wifi-wait)
+            if re.search(r"(?i)digitalRead\s*\(\s*(?:\w*(?:button|btn|switch|key|boot|reset|wake|gpio_?0)\w*|\d+)\s*\)|Serial\d?\s*\.\s*available|"
+                         r"Serial\d?\s*\.\s*read\s*\(|"
+                         r"\.\s*connected\s*\(|\b\w*(?:dma|busy|transfer|complete|done)\w*\b", cond):
+                continue                         # waiting for a person (button held, text typed) or guarded by connected()
+            if re.search(r"HAL_GPIO_ReadPin\s*\([^)]*(?:BTN|BUTTON|Button|B1_|KEY|USER)|HAL_GPIO_ReadPin\s*\(\s*GPIOC\s*,\s*GPIO_PIN_13\s*\)", cond):
+                continue                         # waiting for a person to press the board's button
+            outside = re.search(r"(?<![\w.>])(digitalRead|analogRead|HAL_GPIO_ReadPin|\w+\s*\.\s*(?:available|connected|status|isConnected|read))\s*\(", cond)
+            flags = [g for g in re.findall(r"(?<![\w.>])([A-Za-z_]\w*)", cond) if g in glob and re.search(r"\bvolatile\b", glob[g][0])]
+            if outside or flags:
+                what = re.sub(r"\s+", "", outside.group(1)) + "()" if outside else "`%s`" % flags[0]
+                report(b0 + m.start(), "emb-wait-forever", "`while (%s);` waits for %s with no time limit - if it never comes, the device "
+                       "hangs here" % (re.sub(r"\s+", " ", text[o + 1:c]).strip()[:40], what))
+    # 6 - String / malloc inside loop(): the heap breaks into small pieces
+    strings = set(re.findall(r"(?<![\w.>])String\s+([A-Za-z_]\w*)", s))
+    for fname, params, b0, b1 in funcs:
+        if fname != "loop":
+            continue
+        body = s[b0:b1]
+        reserved = set(re.findall(r"(?<![\w.>])([A-Za-z_]\w*)\s*\.\s*reserve\s*\(", s))
+        hit = None if wide else re.search(r"(?<![\w.>])String\s+[A-Za-z_]\w*\s*[=(;]|(?<![\w.>])String\s*\(", body)
+        if not hit and not wide:
+            for v in strings - reserved:
+                hit = re.search(r"(?<![\w.>])%s\s*(?:\+=|=[^=;]*\+)|(?<![\w.>])%s\s*\.\s*concat\s*\(" % (re.escape(v), re.escape(v)), body)
+                if hit:
+                    break
+        if hit:
+            report(b0 + hit.start(), "emb-string-in-loop",
+                   "`%s` inside loop() asks for new heap memory on every turn" % re.sub(r"\s+", " ", text[b0 + hit.start():b0 + hit.end()]).strip()[:40])
+        else:
+            hm = re.search(r"(?<![\w.>])(malloc|calloc|realloc)\s*\(|(?<![\w.>])new\s+[A-Za-z_]", body)
+            if hm and re.search(r"(?<![\w.>])(?:free\s*\(|delete\b)", body[hm.end():]):
+                hm = None                         # given back in the same turn: nothing piles up
+            if hm:
+                report(b0 + hm.start(), "emb-heap-in-loop", "`%s` inside loop() asks for heap memory on every turn"
+                       % re.sub(r"\s+", " ", text[b0 + hm.start():b0 + hm.end()]).strip()[:30])
+
+    # 7 - (8-bit boards) numbers worked out as a 16-bit int: 60 * 1000 is -5536 on an Uno
+    if not wide and not re.search(r"\bHAL_|stm32|\bUSER CODE\b", text):
+        for m in re.finditer(r"(?<![\w.*)\]])\s*(\d+)((?:\s*\*\s*\d+)+)(?![\w.]|\s*[*/])", s):
+            nums = [m.group(1)] + re.findall(r"\d+", m.group(2))
+            tail = s[m.end():m.end() + 3]
+            lead = s[:m.start() + len(m.group(0)) - len(m.group(0).lstrip())].rstrip()[-1:]
+            if lead and (lead.isalnum() or lead in "_.*)]"):
+                continue                         # part of a longer product: 5UL * 60 * 1000 is long from its first number
+            if re.match(r"[uUlL]", tail):
+                continue                         # 1000UL: the last number is long, so the whole product is long
+            prod = 1
+            for x in nums:
+                prod *= int(x)
+            if prod <= 32767:
+                continue
+            before = s[max(0, m.start() - 30):m.start()]
+            if re.search(r"\(\s*(?:unsigned\s+)?long\s*\)\s*$|\(\s*u?int32_t\s*\)\s*$|\(\s*float\s*\)\s*$|\(\s*double\s*\)\s*$", before):
+                continue
+            shown = re.sub(r"\s+", " ", text[m.start():m.end()]).strip()
+            report(m.start() + (len(m.group(0)) - len(m.group(0).lstrip())), "emb-int-overflow",
+                   "`%s` = %s, but an int on this board stops at 32,767, so it is worked out as %d" % (shown, f"{prod:,}",
+                                                                                                    ((prod + 32768) % 65536) - 32768))
+    # 8 - attachInterrupt() given a pin number (8-bit boards: interrupt 0 is pin 2)
+    if not wide:
+        for m in re.finditer(r"(?<![\w.>])attachInterrupt\s*\(", s):
+            args = _c_args(s, m.end() - 1)
+            if not args:
+                continue
+            first = s[args[0][0]:args[0][1]].strip()
+            if re.match(r"digitalPinToInterrupt\s*\(|NOT_AN_INTERRUPT", first):
+                continue
+            if re.fullmatch(r"\d+", first) and int(first) >= 2 or re.fullmatch(r"\w*(?:PIN|[Pp]in)\w*", first):
+                report(m.start(), "emb-interrupt-number", "`attachInterrupt(%s, ...)` - on an Uno this is the interrupt number, not the "
+                       "pin (interrupt 0 = pin 2, interrupt 1 = pin 3)" % first)
+    # 9 - (ESP32 / ESP8266) an interrupt function outside IRAM
+    if ESP_MARK.search(text):
+        attached = set()
+        for m in re.finditer(r"(?<![\w.>])(attachInterrupt|attachInterruptArg|timerAttachInterrupt|gpio_isr_handler_add)\s*\(", s):
+            args = _c_args(s, m.end() - 1)
+            if len(args) >= 2:
+                attached.add(s[args[1][0]:args[1][1]].strip().lstrip("&").strip())
+        for fname, params, b0, b1 in funcs:
+            if fname not in attached:
+                continue
+            hdr_start = max(s.rfind(";", 0, b0), s.rfind("}", 0, b0), s.rfind("\n#", 0, b0), 0)
+            hdr = s[hdr_start:b0]
+            if re.search(r"\b(?:IRAM_ATTR|ICACHE_RAM_ATTR|ARDUINO_ISR_ATTR)\b", hdr):
+                continue
+            if _non_esp_branch(text, _line(text, b0)):
+                continue                         # #if defined(ARDUINO_AVR_UNO) ... : this copy is for a board without flash cache
+            fm = re.search(r"\b%s\s*\(" % re.escape(fname), s[hdr_start:b0])
+            report(hdr_start + (fm.start() if fm else 0), "emb-isr-no-iram", "`%s()` runs as an interrupt but is not marked IRAM_ATTR" % fname)
+    # 10 - STM32 HAL: a buffer inside the function handed to a call that keeps working after the function returns
+    for fname, params, b0, b1 in funcs:
+        if fname == "main":
+            continue                             # main() never returns, so its buffers live forever
+        body = s[b0:b1]
+        local = {lm.group(1) for lm in re.finditer(r"(?<![\w.>])(?<!static )(?:u?int(?:8|16|32)_t|char|unsigned\s+char|uint8|u8)\s+"
+                                                    r"([A-Za-z_]\w*)\s*\[[^\]]*\]", body)
+                 if not re.search(r"\bstatic\s+(?:const\s+)?[\w ]*$", body[max(0, lm.start() - 40):lm.start()])}
+        if not local:
+            continue
+        for cm in re.finditer(r"(?<![\w.>])(HAL_\w+_(?:Transmit|Receive|TransmitReceive|Write|Read|Start)\w*_(?:IT|DMA))\s*\(", body):
+            args = _c_args(s, b0 + cm.end() - 1)
+            for x, y in args[1:3]:
+                a = re.sub(r"^\(\s*\w+\s*\*\s*\)\s*|^&|\[\s*0\s*\]$|\s+", "", s[x:y])
+                if a in local:
+                    report(b0 + cm.start(), "emb-dma-stack-buffer", "`%s(..., %s, ...)` - `%s` lives inside %s(), but the transfer goes "
+                           "on after %s() returns" % (cm.group(1), a, a, fname, fname))
+                    break
+    # 11 - a Wi-Fi / MQTT password written in the code
+    strings = dict(re.findall(r"(?<![\w.>])(?:const\s+)?(?:char\s*\*\s*|char\s+|String\s+|const\s+char\s+)(?:const\s+)?([A-Za-z_]\w*)\s*(?:\[\s*\])?\s*=\s*\"([^\"\n]*)\"", text))
+    strings.update(re.findall(r"(?m)^\s*#\s*define\s+([A-Za-z_]\w*)\s+\"([^\"\n]*)\"", text))
+
+    def literal(arg):
+        a = text[arg[0]:arg[1]].strip()
+        lm = re.fullmatch(r"\"([^\"\n]*)\"", a)
+        if lm:
+            return lm.group(1)
+        if a in strings:
+            return strings[a]
+        return None
+    for m in re.finditer(r"(?<![\w>])(WiFi\s*\.\s*begin|WiFiMulti\s*\.\s*addAP|\w+\s*\.\s*addAP|\w+\s*\.\s*connect|\w+\s*\.\s*setCredentials|"
+                         r"\w+\s*\.\s*setUsernamePassword)\s*\(", s):
+        call = re.sub(r"\s+", "", m.group(1))
+        args = _c_args(s, m.end() - 1)
+        idx = {"WiFi.begin": 1}.get(call, None)
+        if call.endswith(".addAP"):
+            idx = 1
+        elif call.endswith((".setCredentials", ".setUsernamePassword")):
+            idx = 1
+        elif call.endswith(".connect") and call != "WiFi.connect":
+            idx = 2 if len(args) >= 3 else None  # PubSubClient connect(id, user, pass)
+        if idx is None or len(args) <= idx:
+            continue
+        pw = literal(args[idx])
+        if pw is None or len(pw) < 4 or re.search(r"(?i)^(?:your|my|enter|insert|change|<|\*+$|x+$|password$|pass$|secret$|\.\.\.|todo|"
+                                                  r"wifi[_ -]?pass|mqtt[_ -]?pass|ssid$)|^(?:test|demo|example|sample|dummy|fake)|"
+                                                  r"^(?:pass)+(?:word)?\d*$|^1234|placeholder", pw):
+            continue
+        report(m.start(), "emb-wifi-password", "the password for `%s(...)` is written in the code" % call)
+    # 12 - waiting for Wi-Fi / a server with no time limit (while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); })
+    for fname, params, b0, b1 in funcs:
+        for m in re.finditer(r"(?<![\w.>])while\s*\(", s[b0:b1]):
+            o = b0 + m.end() - 1
+            c = _match_close(s, o)
+            cond = s[o + 1:c]
+            if not WIFI_COND.search(cond):
+                continue
+            if re.search(r"(?i)millis|micros|timeout|tries|retr|count|attempt|deadline|elapsed|Tick|--|\+\+|&&|\|\|", cond):
+                continue
+            k = c + 1
+            while k < b1 and s[k].isspace():
+                k += 1
+            if s[k] == ";":
+                stmts = ["delay(0)"]             # while (WiFi.status() != WL_CONNECTED);
+            elif s[k] == "{":
+                e = _match_close(s, k)
+                stmts = [x.strip() for x in s[k + 1:e].split(";") if x.strip()] or ["delay(0)"]
+            else:
+                continue
+            if stmts and all(re.fullmatch(r"(?:delay|yield|vTaskDelay|Serial\d?\s*\.\s*print\w*|digitalWrite|WiFi\s*\.\s*begin)\s*\(.*\)", x, re.S)
+                             for x in stmts):
+                report(b0 + m.start(), "emb-wifi-wait", "`while (%s)` waits for the network with no time limit"
+                       % re.sub(r"\s+", " ", text[o + 1:c]).strip()[:40])
+    if "USER CODE BEGIN" in text and _cubemx_project(rel, ioc_dirs):
+        out += _cubemx_outside(rel, text, s, funcs)
+    return out
+
+
+CUBE_BLOCK = re.compile(r"/\*\s*USER CODE BEGIN\s+([^*]*?)\s*\*/.*?/\*\s*USER CODE END\s+\1\s*\*/", re.S)
+CUBE_STMT = re.compile(r"(?:HAL_Init|SystemClock_Config|PeriphCommonClock_Config|MPU_Config|MX_\w+|HAL_\w+_IRQHandler|HAL_IncTick|"
+                       r"HAL_SYSTICK_IRQHandler|HAL_GPIO_EXTI_IRQHandler|HAL_\w+_EXTI_IRQHandler|osKernelInitialize|osKernelStart|"
+                       r"MX_FREERTOS_Init|osThreadNew|osDelay|Error_Handler|__disable_irq|__enable_irq|HAL_\w+_IRQHandler)\s*\([^;]*\)"
+                       r"|return\s*\w*|(?:\w+Handle)\s*=\s*osThreadNew\s*\([^;]*\)")
+CUBE_FUNC_OK = re.compile(r"^(?:main|SystemClock_Config|PeriphCommonClock_Config|MPU_Config|MX_\w+|Error_Handler|assert_failed|\w+_IRQHandler|"
+                          r"\w+_Handler|HAL_\w+Msp(?:Init|DeInit)|HAL_MspInit|HAL_MspDeInit|StartDefaultTask|Start\w+Task|"
+                          r"HAL_TIM_PeriodElapsedCallback|HAL_InitTick|HAL_SuspendTick|HAL_ResumeTick|SystemInit|"
+                          r"SystemCoreClockUpdate|_\w+|configureTimerForRunTimeStats|getRunTimeCounterValue|vApplication\w+)$")
+
+
+def _cubemx_project(rel, ioc_dirs):
+    """Is there a CubeMX project file (.ioc) in this file's folder or a folder above it? Without one, Generate Code cannot
+    run again, and the USER CODE markers are only leftovers."""
+    return any(d == "" or rel.startswith(d + "/") for d in ioc_dirs)
+
+
+def _cubemx_outside(rel, text, s, funcs):
+    """Lines a person wrote in a CubeMX-generated file outside the USER CODE markers: Generate Code deletes them."""
+    out = []
+    keep = [(m.start(), m.end()) for m in CUBE_BLOCK.finditer(text)]
+    if not keep:
+        return out
+
+    def kept(p):
+        return any(a <= p < b for a, b in keep)
+    for fname, params, b0, b1 in funcs:
+        if kept(b0):
+            continue                             # a function written inside a USER CODE block
+        hdr = s[max(s.rfind(";", 0, b0), s.rfind("}", 0, b0), 0):b0]
+        fm = re.search(r"\b%s\s*\(" % re.escape(fname), hdr)
+        if not CUBE_FUNC_OK.match(fname):
+            pos = max(s.rfind(";", 0, b0), s.rfind("}", 0, b0), 0) + (fm.start() if fm else 0)
+            add(out, rel, _line(text, pos), "emb-cubemx-outside-user-code", "`%s()` is written outside the USER CODE markers - "
+                "Generate Code deletes it" % fname)
+            continue
+        if fname != "main" and not fname.endswith("_IRQHandler") and not fname.endswith("_Handler"):
+            continue                             # MX_*_Init() and friends: generated from the settings
+        i = b0 + 1
+        while i < b1:
+            j = s.find(";", i, b1)
+            if j < 0:
+                break
+            stmt_start = i
+            while stmt_start < j and (s[stmt_start].isspace() or s[stmt_start] in "{}"):
+                stmt_start += 1
+            stmt = s[stmt_start:j].strip()
+            # control words that open a block: while (1) { ... }
+            head = re.match(r"(?:while\s*\(\s*1\s*\)|for\s*\(\s*;\s*;\s*\))\s*\{?\s*", stmt)
+            if head:
+                stmt_start += head.end()
+                stmt = stmt[head.end():].strip()
+            if stmt and not kept(stmt_start) and not CUBE_STMT.fullmatch(stmt) and not re.fullmatch(r"[{}\s]*", stmt):
+                add(out, rel, _line(text, stmt_start), "emb-cubemx-outside-user-code", "`%s;` in %s() is outside the USER CODE markers - "
+                    "Generate Code deletes it" % (re.sub(r"\s+", " ", text[stmt_start:j]).strip()[:50], fname))
+                break
+            i = j + 1
+    return out
+
+
+def check_embedded_project(texts):
+    """Embedded checks that need the whole project: a callback in one file, the call that starts it in another."""
+    out = []
+    files = {r: t for r, t in texts.items() if r.lower().endswith((".c", ".h", ".ino", ".cpp")) and not C_TEST_FILE.search(r)
+             and not VENDOR_HAL.search(r)}
+    if not files:
+        return out
+    strip = {r: _c_strip(t) for r, t in files.items()}
+    allcode = "\n".join(strip.values())
+    # UART receive started with _IT, callback does not start it again
+    rearm_elsewhere = False                      # started again from the main loop, after the callback raised a flag
+    for r, cs in strip.items():
+        for fname, params, b0, b1 in _c_functions(cs):
+            for cm in re.finditer(r"(?<![\w.>])HAL_UART_Receive_(?:IT|DMA)\s*\(", cs[b0:b1]):
+                if fname == "HAL_UART_RxCpltCallback":
+                    continue
+                if fname != "main" and not fname.startswith("MX_") and "Init" not in fname:
+                    rearm_elsewhere = True
+                elif fname == "main" and re.search(r"\b(?:while\s*\(\s*1\s*\)|for\s*\(\s*;\s*;\s*\))", cs[b0:b0 + cm.start()]):
+                    rearm_elsewhere = True
+    if re.search(r"(?<![\w.>])HAL_UART_Receive_IT\s*\(", allcode) and not rearm_elsewhere:
+        for r, cs in strip.items():
+            for fname, params, b0, b1 in _c_functions(cs):
+                if fname != "HAL_UART_RxCpltCallback" or re.search(r"\b__weak\b|weak\s*\)\s*\)", cs[max(0, b0 - 200):b0].rsplit(";", 1)[-1]):
+                    continue
+                body = cs[b0:b1]
+                helpers = {h for h in re.findall(r"(?<![\w.>])([A-Za-z_]\w*)\s*\(", body)}
+                rearm = re.search(r"(?<![\w.>])HAL_UART_Receive_(?:IT|DMA)\s*\(", body) or any(
+                    re.search(r"(?<![\w.>])HAL_UART_Receive_(?:IT|DMA)\s*\(", cs2[c0:c1])
+                    for r2, cs2 in strip.items() for f2, _, c0, c1 in _c_functions(cs2) if f2 in helpers)
+                if not rearm:
+                    add(out, r, _line(files[r], cs.rfind("HAL_UART_RxCpltCallback", 0, b0)), "emb-uart-not-rearmed",
+                        "HAL_UART_RxCpltCallback() does not call HAL_UART_Receive_IT() again - only the first message is received")
+    # GPIO port initialised without its clock
+    if "HAL_GPIO_Init" in allcode:
+        macros = {}
+        for t in files.values():
+            for mm in re.finditer(r"(?m)^\s*#\s*define\s+(\w+)\s+\(?\s*(GPIO[A-K])\s*\)?\s*$", t):
+                macros[mm.group(1)] = mm.group(2)
+        enabled = set(re.findall(r"__HAL_RCC_GPIO([A-K])_CLK_ENABLE\s*\(", allcode))
+        enabled |= set(re.findall(r"LL_AHB\d_GRP\d_EnableClock\s*\([^)]*GPIO([A-K])", allcode))
+        if re.search(r"RCC->(?:AHB\d?|APB2)ENR\s*\|=", allcode):
+            enabled |= set("ABCDEFGHIJK")        # clocks switched on by hand through the register: trust it
+        for r, cs in strip.items():
+            for mm in re.finditer(r"(?<![\w.>])HAL_GPIO_Init\s*\(\s*(\w+)", cs):
+                port = macros.get(mm.group(1), mm.group(1))
+                pm = re.fullmatch(r"GPIO([A-K])", port)
+                if pm and pm.group(1) not in enabled:
+                    add(out, r, _line(files[r], mm.start()), "emb-gpio-no-clock", "HAL_GPIO_Init(%s, ...) - but "
+                        "__HAL_RCC_GPIO%s_CLK_ENABLE() is never called, so port %s has no clock" % (mm.group(1), pm.group(1), pm.group(1)))
+    # watchdog started, never fed
+    start = re.compile(r"(?<![\w.>])(HAL_IWDG_Init|HAL_WWDG_Init|wdt_enable|esp_task_wdt_add|IWatchdog\s*\.\s*begin|rp2040\s*\.\s*wdt_begin|"
+                       r"watchdog_enable)\s*\(")
+    feed = re.compile(r"(?<![\w.>])(?:HAL_IWDG_Refresh|HAL_WWDG_Refresh|wdt_reset|esp_task_wdt_reset|IWatchdog\s*\.\s*reload|"
+                      r"rp2040\s*\.\s*wdt_reset|watchdog_update|LL_IWDG_ReloadCounter|__HAL_IWDG_RELOAD_COUNTER|IWDG->KR\s*=)\s*\(?")
+    if not feed.search(allcode) and not feed.search("\n".join(files.values())):
+        for r, cs in strip.items():
+            sm = start.search(cs)
+            if sm:
+                add(out, r, _line(files[r], sm.start()), "emb-watchdog-not-fed", "`%s()` starts the watchdog, but nothing in the "
+                    "project ever feeds it" % re.sub(r"\s+", "", sm.group(1)))
+                break
+    # MQTT client never given time
+    for r, cs in strip.items():
+        for mm in re.finditer(r"(?<![\w.>])(PubSubClient|MqttClient)\s+([A-Za-z_]\w*)\s*[(;{]", cs):
+            kind, name = mm.group(1), mm.group(2)
+            used = re.search(r"(?<![\w.>])%s\s*\.\s*(?:publish|subscribe|beginMessage)\s*\(" % re.escape(name), allcode)
+            ran = re.search(r"(?<![\w.>])%s\s*\.\s*%s\s*\(" % (re.escape(name), "loop" if kind == "PubSubClient" else "poll"), allcode)
+            if used and not ran:
+                add(out, r, _line(files[r], mm.start()), "emb-mqtt-no-loop", "`%s %s` - %s.%s() is never called, so messages are not "
+                    "read and the broker drops the connection" % (kind, name, name, "loop" if kind == "PubSubClient" else "poll"))
+    return out
+
+
 C_TEST_FILE = re.compile(r"(?i)(^|/)(?:test[_-]?\w*|\w*[_-]tests?)\.[ch]$|(^|/)\w*_?test\.[ch]$")
 
 
@@ -4201,7 +4815,8 @@ def check(root):
     texts, found, pages = {}, [], {}
     for rel, size in project.files.items():
         ext = rel.rsplit(".", 1)[-1].lower() if "." in rel else ""
-        if ext not in ("py", "js", "mjs", "cjs", "jsx", "ts", "tsx", "html", "htm", "css", "json", "md", "markdown", "vue", "svelte", "c", "h") \
+        if ext not in ("py", "js", "mjs", "cjs", "jsx", "ts", "tsx", "html", "htm", "css", "json", "md", "markdown", "vue", "svelte", "c", "h",
+                       "ino") \
                 or size > MAX_SIZE or rel.endswith((".min.js", ".min.css", ".d.ts")) or posixpath.basename(rel) in ("package-lock.json",):
             continue
         try:
@@ -4219,6 +4834,7 @@ def check(root):
     # the project's own assert() that is never switched off (Redis serverAssert style): side effects in it are safe
     c_assert_on = any(re.search(r"(?m)^\s*#\s*define\s+assert\s*\(", t) for r, t in texts.items() if r.lower().endswith(".h"))
     desktop_app = _uses_electron(project.root)
+    ioc_dirs = {posixpath.dirname(r) for r in project.files if r.lower().endswith(".ioc")}
     for rel, text in texts.items():
         ext = rel.rsplit(".", 1)[-1].lower()
         test = bool(TEST_PATH.search(rel))
@@ -4241,10 +4857,13 @@ def check(root):
                 found += check_md(rel, text, files, slugs_of)
             elif ext in ("c", "h") and not test and not C_TEST_FILE.search(rel):
                 found += check_c(rel, text, c_assert_on)
+            if ext in ("ino", "c", "h") and not test and not C_TEST_FILE.search(rel) and EMB_MARK.search(text) and not VENDOR_HAL.search(rel):
+                found += check_embedded(rel, text, ioc_dirs)
         except Exception as e:                      # one odd file must never stop the whole check
             print("  (skipped %s: %s)" % (rel, type(e).__name__))
             continue
     try:
+        found += check_embedded_project(texts)
         found += c_include_guards(texts)
     except Exception as e:
         print("  (C include-guard check skipped: %s)" % type(e).__name__)

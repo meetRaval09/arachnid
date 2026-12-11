@@ -42,6 +42,8 @@ jobs:
           ARACHNID_ESBUILD_DIR="$RUNNER_TEMP/esb" python qa_slim_brutal.py
       - name: Brutal C test (78 memory, buffer, file and security bugs, clean twin must stay silent)
         run: python qa_c_brutal.py
+      - name: Brutal embedded test (32 Arduino, ESP32 and STM32 bugs, clean twin must stay silent)
+        run: python qa_embedded_brutal.py
       - name: Known security holes (live check against the OSV database)
         run: |
           mkdir -p /tmp/vuln

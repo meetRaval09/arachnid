@@ -14,7 +14,8 @@
   <img src="docs/arachnid-demo.gif" alt="Arachnid scanning a small project, listing what it found, then fixing only the safe typo" width="760">
 </p>
 
-Arachnid is an open-source bug finder and safe auto-fixer for web, Python, TypeScript and C projects. It reads
+Arachnid is an open-source bug finder and safe auto-fixer for web, Python, TypeScript and C projects, including
+firmware for Arduino, ESP32 and STM32 boards. It reads
 the whole project, reports each problem with its file and line, and changes a file only after a safety gate has
 proven that the product still looks and behaves exactly the same.
 
@@ -68,6 +69,7 @@ the clean twin gets **zero** findings. All of them run on every push.
 | HTML: a shop with 38 hidden bugs | **38 / 38** · 0 false alarms |
 | CSS: a studio site with 30 hidden bugs | **30 / 30** · 0 false alarms |
 | C: an inventory program with 78 hidden bugs | **78 / 78** · 0 false alarms |
+| Embedded: an Uno, an ESP32 and an STM32 (CubeMX) project with 32 hidden bugs | **32 / 32** · 0 false alarms |
 | JavaScript: 14 debugging leftovers | **14 / 14** · 0 false alarms |
 | Python: 15 debugging leftovers | **15 / 15** · 0 false alarms |
 | TypeScript: 5 type errors and 9 leftovers | **14 / 14** · 0 false alarms |
@@ -123,6 +125,7 @@ python qa_accuracy.py         # 30 planted problems, 20 correct look-alikes
 python qa_html_brutal.py      # 38 hidden HTML bugs + clean twin
 python qa_css_brutal.py       # 30 hidden CSS bugs + clean twin
 python qa_c_brutal.py         # 78 hidden C bugs + clean twin
+python qa_embedded_brutal.py  # 32 hidden Arduino / ESP32 / STM32 bugs + clean twin
 python qa_js_brutal.py        # 14 JavaScript leftovers + clean twin
 python qa_py_brutal.py        # 15 Python leftovers + clean twin
 python qa_ts_brutal.py        # 14 TypeScript problems + clean twin (needs: npm install --no-save typescript@5.8.3)
