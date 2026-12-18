@@ -1049,6 +1049,40 @@ def main():
         k = [(e.get("kind"), e.get("file"), e.get("line")) for e in got if (e.get("kind") or "").startswith("cpp-")]
         check("a variable passed on again after std::move (no switch in between) is still found", ("cpp-use-after-move", "bugs.cpp", 7) in k, str(k))
         check("new std::pair<int, int>[n] freed with plain delete is still found", ("cpp-delete-mismatch", "bugs.cpp", 12) in k, str(k))
+
+        print("Case: Keycloak / Quarkus docs (names of people and companies, quoted words, tech words)")
+        kd = tmp / "names"
+        kd.mkdir()
+        (kd / "MAINTAINERS.md").write_text(
+            "# Maintainers\n\n* [Marek Posolda](https://github.com/mposolda) (Red Hat)\n* [Stan Silvert](https://github.com/ssilvert) (IBM)\n"
+            "* [Stian Thorgersen](https://github.com/stianst) (Red Hat)\n* [Michal Hajas](https://github.com/mhajas) (Red Hat)\n", encoding="utf-8")
+        (kd / "ADOPTERS.md").write_text("# Adopters\n\n* Appier\n* Chassi\n", encoding="utf-8")
+        (kd / "translation.md").write_text(
+            "# Spanish\n\n- Use the formal \"usted\" form instead of the informal one.\n\n"
+            "The security team does not issue CVEs for experimental features. Links use rel=\"noreferrer noopener\" and printf syntax.\n"
+            "Build it with mvn, test it in jsdom, and run the servlet with jbang over stdio.\n", encoding="utf-8")
+        got = scan(kd)
+        sp = [k[3] for k in kinds("spelling")]
+        check("names of people in a maintainers list (Marek, Stian, Michal, Silvert) are not typos",
+              not [x for x in sp if any(n in x for n in ("Marek", "Stian", "Michal", "Silvert"))], str(sp))
+        check("company names alone in a list item (Appier, Chassi) are not typos", not [x for x in sp if "Appier" in x or "Chassi" in x], str(sp))
+        rep = json.loads((HERE / "reports" / "spelling-report.json").read_text(encoding="utf-8"))
+        usted = [f for f in rep.get("findings", []) if f.get("word") == "usted"]
+        check("a word in quotes (\"usted\") is never auto-fixed", all(f.get("confidence") != "high" for f in usted), str(usted))
+        check("CVEs, noreferrer, noopener, printf, mvn, jsdom, servlet, jbang, stdio are not typos",
+              not [x for x in sp if not x.startswith("usted")], str(sp))
+
+        print("Case: the same shapes, but real typos")
+        kt = tmp / "names-real"
+        kt.mkdir()
+        (kt / "notes.md").write_text(
+            "# Notes\n\n* Recieve the parcel before noon.\n\nTeh cat sat on the mat. Please use the \"recieve\" button and the noreferer link.\n",
+            encoding="utf-8")
+        got = scan(kt)
+        sp = [k[3] for k in kinds("spelling")]
+        check("a typo at the start of a list item is still found (Recieve)", any("Recieve" in x for x in sp), str(sp))
+        check("a typo at the start of a sentence is still found (Teh)", any("Teh" in x for x in sp), str(sp))
+        check("a misspelled button label in quotes is still found (\"recieve\")", any(x.startswith("recieve") for x in sp), str(sp))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("\nREGRESSION TEST: %d passed, %d failed" % (len(OK), len(BAD)))

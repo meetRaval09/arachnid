@@ -86,6 +86,7 @@ JOINED = {"noone": "no one", "alot": "a lot", "eachother": "each other", "infact
 
 # Words that are normal in code but missing from an everyday English dictionary.
 TECH_WORDS = set("""
+emoji emojis cve cves proto protobuf wildfly printf sprintf snprintf fprintf tidb quarkus rcue noreferrer noopener nofollow newline newlines whoami noop helvetica arial jsdom undici errmsg servlet servlets jbang stdio jittering jittered dagster textbox textboxes weblate mvn jboss liquibase recaptcha mariadb totp javadoc javadocs cncf asciidoc asciidoctor monospace keycloak
 nsis blit blits blitted blitting zoomies uvicorn diff diffs diffed diffing webhook webhooks
 tech app apps cert certs onboard onboarded onboarding clicky clickier
 kube kubectl kubeconfig kubecontext kwargs buildah podman acr ecr gcr webserver pyenv venv virtualenv checksum checksums dtype dtypes
@@ -125,6 +126,20 @@ thumbnail thumbnails tooltip lightbox carousel accordion tabs tab navbar footer 
 # ----------------------------------------------------------------------------
 # Small helpers
 # ----------------------------------------------------------------------------
+
+NAME_WORD = re.compile(r"[A-Z][a-z\u00c0-\u017f]+")
+
+
+def looks_like_name(line, col, word):
+    """Is this capitalised word a person's or company's name? Signs: next to another capitalised word
+    (Firstname Lastname), inside a Markdown link's text ([Marek Posolda](...)), or alone in a list item (* Appier)."""
+    before, after = line[:col], line[col + len(word):]
+    if re.match(r"\s+[A-Z][a-z\u00c0-\u017f]+", after) or re.search(r"[A-Z][a-z\u00c0-\u017f]+\s+$", before):
+        return True
+    if re.search(r"\[[^\]]*$", before) and re.match(r"[^\[]*\]\(", after):
+        return True
+    return bool(re.fullmatch(r"\s*(?:[-*+]|\d+[.)])\s+", before) and re.fullmatch(r"\s*(?:\([^)]*\))?\s*[.,;]?\s*", after))
+
 def line_starts(text):
     starts = [0]
     for m in re.finditer("\n", text):
@@ -854,6 +869,11 @@ def run_check(root, extra_allow=()):
             ln = bisect.bisect_right(starts, off)
             col = off - starts[ln - 1]
             line_text = text[starts[ln - 1]:starts[ln] - 1 if ln < len(starts) else len(text)].rstrip("\r\n")
+            if w[0].isupper() and looks_like_name(line_text, col, w):
+                continue              # [Marek Posolda](...), Stan Silvert, "* Appier" in a list of companies
+            if re.search(r"[\"\u201c\u2018']%s[\"\u201d\u2019']" % re.escape(w), line_text[max(0, col - 1):col + len(w) + 1]) \
+                    and k == "prose":
+                conf = "medium"       # use the formal "usted" form: a quoted word may be a foreign word or a label - report, never auto-fix
             lo = max(0, col - 35)
             snippet = line_text[lo:col + len(w) + 35].strip()
             findings.append({
