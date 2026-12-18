@@ -1011,6 +1011,44 @@ def main():
         check("a watchdog that is really never fed is still found", any(k[0] == "emb-watchdog-not-fed" for k in emb), str(emb))
         check("a UART receive started only once, never again, is still found", any(k[0] == "emb-uart-not-rearmed" for k in emb), str(emb))
         check("code outside USER CODE in a project that has its .ioc is still found", any(k[0] == "emb-cubemx-outside-user-code" for k in emb), str(emb))
+
+        print("Case: real C++ code (cxxopts, TheAlgorithms/C-Plus-Plus)")
+        cx = tmp / "cpp-real"
+        cx.mkdir()
+        (cx / "options.cpp").write_text(
+            "#include <string>\n#include <vector>\n#include <unordered_set>\nenum class Mode { Replace, Append };\n"
+            "struct Options { std::vector<std::string> pos; std::unordered_set<std::string> set;\n"
+            "  void parse(std::vector<std::string> options, Mode mode);\n};\n"
+            "void Options::parse(std::vector<std::string> options, Mode mode)\n{\n  switch (mode) {\n    case Mode::Replace:\n"
+            "      pos = std::move(options);\n      set = std::unordered_set<std::string>(pos.begin(), pos.end());\n      break;\n"
+            "    case Mode::Append:\n      pos.insert(pos.end(), options.begin(), options.end());\n      break;\n  }\n}\n", encoding="utf-8")
+        (cx / "swap_sort.cpp").write_text(
+            "#include <algorithm>\n#include <utility>\nint minSwaps(int arr[], int n) {\n"
+            "    std::pair<int, int> *arrPos = new std::pair<int, int>[n];\n    for (int i = 0; i < n; i++) {\n"
+            "        arrPos[i].first = arr[i];\n        arrPos[i].second = i;\n    }\n    std::sort(arrPos, arrPos + n);\n"
+            "    int first = arrPos[0].second;\n    delete[] arrPos;\n    return first;\n}\n", encoding="utf-8")
+        (cx / "vector_test.cpp").write_text(
+            "#include <cassert>\n#include <string>\n#include <vector>\nstatic void test() {\n    std::vector<std::string> v3{\"a\", \"b\"};\n"
+            "    std::vector<std::string> v4 = std::move(v3);\n    assert(v4.size() == 2);\n    assert(v3.size() == 0);\n"
+            "    assert(v3.empty());\n}\nint main() {\n    test();\n    return 0;\n}\n", encoding="utf-8")
+        got = scan(cx)
+        k = [(e.get("kind"), e.get("file"), e.get("line")) for e in got if (e.get("kind") or "").startswith("cpp-")]
+        check("moved in one switch case, used in another case: not a use after move", not [x for x in k if x[0] == "cpp-use-after-move"], str(k))
+        check("new std::pair<int, int>[n] freed with delete[] is correct (a comma inside <...>)",
+              not [x for x in k if x[0] == "cpp-delete-mismatch"], str(k))
+
+        print("Case: the same shapes, but real problems")
+        cy = tmp / "cpp-real-bugs"
+        cy.mkdir()
+        (cy / "bugs.cpp").write_text(
+            "#include <string>\n#include <utility>\n#include <vector>\nvoid keep(std::vector<std::string> v);\n"
+            "void twice(std::vector<std::string> items) {\n    keep(std::move(items));\n    keep(items);\n}\n"
+            "int pairs(int n) {\n    std::pair<int, int> *p = new std::pair<int, int>[n];\n    int x = p[0].first;\n    delete p;\n    return x;\n}\n",
+            encoding="utf-8")
+        got = scan(cy)
+        k = [(e.get("kind"), e.get("file"), e.get("line")) for e in got if (e.get("kind") or "").startswith("cpp-")]
+        check("a variable passed on again after std::move (no switch in between) is still found", ("cpp-use-after-move", "bugs.cpp", 7) in k, str(k))
+        check("new std::pair<int, int>[n] freed with plain delete is still found", ("cpp-delete-mismatch", "bugs.cpp", 12) in k, str(k))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("\nREGRESSION TEST: %d passed, %d failed" % (len(OK), len(BAD)))

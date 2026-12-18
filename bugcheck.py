@@ -391,6 +391,74 @@ RULES = {
                          "the client only reads messages and answers the broker's 'are you there?' while its loop() / poll() runs; "
                          "without it, nothing subscribed ever arrives and the broker drops the connection",
                          "call `client.loop();` (PubSubClient) or `mqttClient.poll();` (ArduinoMqttClient) in loop()"),
+    "c-handle-leak": ("decision", "a directory, socket or file descriptor that is never closed",
+                      "a program may only hold about 1024 of these at once; a server that leaks one per request stops accepting "
+                      "connections after a while",
+                      "close() / closedir() it on every way out of the function"),
+    "c-leak-loop": ("decision", "memory asked for on every turn of a loop",
+                    "each turn overwrites the pointer from the turn before without freeing it, so a long loop eats memory until the program "
+                    "is killed",
+                    "free / delete it at the end of each turn, or ask for it once before the loop"),
+    "c-leak-overwrite": ("decision", "new memory put in a pointer that still held memory",
+                         "the pointer was the only way to reach the old block; once it points somewhere new, the old block can never be "
+                         "freed",
+                         "free() / delete the old block first, or use a second pointer"),
+    "cpp-delete-mismatch": ("decision", "memory given back the wrong way",
+                            "new[] must be paired with delete[], new with delete and malloc with free; mixing them is undefined "
+                            "behaviour - destructors can be skipped and the heap corrupted",
+                            "use the matching pair, or better a std::vector / std::unique_ptr"),
+    "cpp-thread-not-joined": ("decision", "a thread that is never joined",
+                              "destroying a std::thread that is still joinable calls std::terminate(), which stops the whole program",
+                              "call .join() (or .detach()) before it goes out of scope, or use std::jthread"),
+    "cpp-no-destructor": ("decision", "a class that owns memory but never gives it back",
+                          "the class gets memory with new, but without a destructor nothing ever deletes it",
+                          "add a destructor that deletes it - or hold it in a std::unique_ptr / std::vector and let C++ do it"),
+    "cpp-no-virtual-dtor": ("decision", "a base class without a virtual destructor",
+                            "deleting a derived object through a base-class pointer only runs the base destructor; the derived part "
+                            "(and anything it owns) leaks - formally it is undefined behaviour",
+                            "add `virtual ~Base() = default;` to the base class"),
+    "cpp-erase-in-loop": ("decision", "erase() inside a loop that keeps using the old iterator",
+                          "erase makes the iterator it was given invalid; the loop's ++it then walks through freed memory",
+                          "write `it = c.erase(it);` and only do ++it when nothing was erased"),
+    "cpp-modify-in-range-for": ("decision", "a container changed while a range-for walks over it",
+                                "adding or removing items can move the container's memory, so the loop's hidden iterator points at "
+                                "freed memory",
+                                "collect the changes and apply them after the loop, or loop with an index"),
+    "cpp-dangling-element-ref": ("decision", "a reference into a vector kept while the vector grows",
+                                 "push_back / insert / resize may move all of the vector's items to new memory; references, pointers and "
+                                 "iterators taken before then point at freed memory",
+                                 "take the reference again after the vector grows, keep an index instead, or reserve() first"),
+    "cpp-remove-no-erase": ("decision", "std::remove without erase",
+                            "std::remove only shifts the kept items to the front; the container keeps its size and the removed items "
+                            "are still at the end",
+                            "`v.erase(std::remove(v.begin(), v.end(), x), v.end());` (or std::erase in C++20)"),
+    "cpp-index-past-end": ("decision", "a loop that reads one item past the end",
+                           "valid positions are 0 to size()-1; `i <= size()` also reads position size(), which is not part of the "
+                           "container",
+                           "use `i < v.size()`"),
+    "cpp-size-minus-one": ("decision", "size() - 1 on a container that can be empty",
+                           "size() is unsigned: for an empty container size() - 1 is not -1 but about 18 quintillion, so the loop runs "
+                           "far past the end",
+                           "check `!v.empty()` first, or write `i + 1 < v.size()`"),
+    "cpp-dangling-cstr": ("decision", "a pointer into a temporary string",
+                          "the temporary string is destroyed at the end of the line, so the pointer / string_view points at freed "
+                          "memory",
+                          "keep the std::string in a named variable for as long as you use its c_str()"),
+    "cpp-use-after-move": ("decision", "a variable used after its contents were moved away",
+                           "after std::move(x) the object is in an unspecified state (a string or vector is usually empty), so the "
+                           "later use reads nothing or garbage",
+                           "use it before the move, or give it a new value first"),
+    "cpp-sort-nonstrict": ("decision", "a sort comparator that says true for equal items",
+                           "std::sort needs a strict ordering (<, not <=); with <= it can read past the end of the array and crash",
+                           "use < (or >) in the comparator"),
+    "cpp-accumulate-int": ("decision", "a sum of decimals that throws the decimals away",
+                           "std::accumulate's running total has the type of its start value; 0 is an int, so every decimal number is cut "
+                           "to a whole number",
+                           "start from 0.0 (or 0.0f)"),
+    "cpp-map-index-lookup": ("idea", "map[key] used only to look",
+                             "operator[] inserts the key with an empty value when it is missing, so a check quietly grows the map (and "
+                             "does not compile on a const map)",
+                             "use find(), count() or contains() to only look"),
     "c-fallthrough-maybe": ("idea", "a switch case that runs into the next one",
                             "there is no `break` at the end of this case, so the next case's lines run too; that can be meant, but then "
                             "C programmers mark it so readers (and the compiler) know",
@@ -4806,7 +4874,533 @@ def check_embedded_project(texts):
     return out
 
 
-C_TEST_FILE = re.compile(r"(?i)(^|/)(?:test[_-]?\w*|\w*[_-]tests?)\.[ch]$|(^|/)\w*_?test\.[ch]$")
+# ================================================================================================================
+# C++ (and the leak checks C shares with it)
+# ================================================================================================================
+CPP_MARK = re.compile(r"\b(?:class|namespace|template\s*<|std::|public:|private:|protected:|virtual|nullptr|"
+                      r"#\s*include\s*<(?:vector|string|map|memory|iostream|algorithm|thread)>)")
+CPP_QUAL = re.compile(r"\s*(?:(?:const|volatile|override|final|mutable|try)\b|noexcept\b(?:\s*\([^()]*\))?|&&|&|"
+                      r"->\s*[\w:<>,\s*&]+?(?=\s*\{|\s*;)|=\s*0\b|=\s*default\b|=\s*delete\b)")
+CPP_ALLOC = r"(?:malloc|calloc|strdup|strndup|aligned_alloc)\s*\(|new\b"
+
+
+def _cpp_functions(s):
+    """[(name, params, body_start, body_end)] for C++: understands `) const {`, `) override {`, `-> T {`,
+    constructor set-up lists `) : a(x), b{y} {` and out-of-class names like `Cart::~Cart`. Lambdas stay inside."""
+    out, i, n = [], 0, len(s)
+    ident = re.compile(r"(~?[A-Za-z_]\w*(?:\s*::\s*~?[A-Za-z_]\w*)*|operator\s*(?:\(\)|\[\]|[^\s(]+))\s*\($")
+    while i < n:
+        if s[i] != "(":
+            i += 1
+            continue
+        m = ident.search(s[max(0, i - 120):i + 1])
+        if not m or m.group(1).split("::")[-1].strip() in C_CTRL or m.group(1) in ("sizeof", "alignof", "decltype", "static_assert",
+                                                                                     "__attribute__", "__declspec", "defined", "return"):
+            i += 1
+            continue
+        close = _match_close(s, i)
+        if close <= i:
+            i += 1
+            continue
+        k = close + 1
+        while True:                                  # qualifiers after the parameter list
+            q = CPP_QUAL.match(s, k)
+            if not q or q.end() == k:
+                break
+            k = q.end()
+        while k < n and s[k].isspace():
+            k += 1
+        if k < n and s[k] == ":" and s[k:k + 2] != "::":   # constructor set-up list
+            k += 1
+            while k < n:
+                mm = re.compile(r"\s*[A-Za-z_][\w:]*(?:\s*<[^;{}()]*>)?\s*([({])").match(s, k)
+                if not mm:
+                    break
+                k = _match_close(s, mm.end(1) - 1) + 1
+                mm = re.compile(r"\s*,").match(s, k)
+                if not mm:
+                    break
+                k = mm.end()
+            while k < n and s[k].isspace():
+                k += 1
+        if k < n and s[k] == "{":
+            b1 = _match_close(s, k)
+            name = re.sub(r"\s+", "", m.group(1))
+            out.append((name, s[i + 1:close], k, b1))
+            i = b1 + 1
+            continue
+        i = close + 1
+    return out
+
+
+def _brace_close(s, i):
+    """s[i] is '{' - index of its matching '}' counting braces only (#if / #else can leave ( ) unbalanced)."""
+    depth = 0
+    for k in range(i, len(s)):
+        if s[k] == "{":
+            depth += 1
+        elif s[k] == "}":
+            depth -= 1
+            if not depth:
+                return k
+    return len(s) - 1
+
+
+def _cpp_classes(s):
+    """name -> dict(body=(b0, b1), base=[names], final=bool, virtual=bool (has a virtual method), dtor=None|'virtual'|'plain',
+    pointers={member: declared offset})."""
+    out = {}
+    for m in re.finditer(r"(?<![\w:])(class|struct)\s+(?:\w+\s+)*?([A-Za-z_]\w*)\s*(final\b)?\s*(?::\s*([^{;]*))?\{", s):
+        b0 = m.end() - 1
+        b1 = _brace_close(s, b0)
+        name, body = m.group(2), s[b0 + 1:b1]
+        flat = body
+        while True:
+            nxt = re.sub(r"\{[^{}]*\}", "\x01", flat)
+            if nxt == flat:
+                break
+            flat = nxt                               # every { ... } inside the class (method bodies) becomes one marker
+        bases = [re.sub(r"\b(?:public|private|protected|virtual)\b", "", b).strip().split("<")[0].split("::")[-1].strip()
+                 for b in (m.group(4) or "").split(",") if b.strip()]
+        d = re.search(r"(virtual\s+)?~\s*%s\s*\(" % re.escape(name), flat)
+        dtor = ("virtual" if d.group(1) else "plain") if d else None
+        if not d and re.search(r"(?<![\w:])%s\s*::\s*~\s*%s\s*\(" % (re.escape(name), re.escape(name)), s):
+            dtor = "plain"
+        ptrs = {}
+        for pm in re.finditer(r"(?m)^[ \t]*(?!return\b|delete\b)(?:const\s+)?[A-Za-z_][\w:<>,\s]*?\s*\*\s*([A-Za-z_]\w*)\s*(?:=\s*(?:nullptr|NULL|0)\s*)?;", flat):
+            ptrs[pm.group(1)] = b0 + 1
+        out[name] = dict(body=(b0, b1), base=bases, final=bool(m.group(3)), virtual=bool(re.search(r"\bvirtual\b(?!\s*~)", flat)),
+                         dtor=dtor, pointers=ptrs, kind=m.group(1))
+    return out
+
+
+def _uses_after(s, name, a, b):
+    """First use of `name` in s[a:b] that is not a plain assignment to it (None if none)."""
+    for m in re.finditer(r"(?<![\w.>:])%s\b" % re.escape(name), s[a:b]):
+        after = s[a + m.end():a + m.end() + 4]
+        if re.match(r"\s*=(?!=)", after):
+            return None                              # given a new value before anyone looks at it
+        return a + m.start()
+    return None
+
+
+C_NONOWNING = set("""strlen strnlen strcmp strncmp strcasecmp strncasecmp strchr strrchr strstr strcpy strncpy strcat strncat strdup
+memcpy memmove memset memcmp memchr printf fprintf sprintf snprintf vsnprintf puts fputs fwrite fread fgets fgetc fputc fscanf sscanf
+atoi atol atoll strtol strtoul strtod strtok toupper tolower isalpha isdigit isspace readdir rewinddir telldir seekdir dirfd read write
+pread pwrite recv send recvfrom sendto recvmsg sendmsg connect bind listen setsockopt getsockopt getsockname getpeername fstat fcntl
+ioctl lseek fsync fdatasync ftruncate fchmod fchown flock select poll shutdown memchr strspn strcspn strpbrk qsort bsearch""".split())
+
+
+def _released(s, name, a, b):
+    """True if `name` is freed, deleted, closed, returned, stored somewhere else or handed to a function in s[a:b]."""
+    seg = s[a:b]
+    n = re.escape(name)
+    if re.search(r"(?<![\w.>])(?:free|closedir|close|fclose|kfree|g_free|delete\s*(?:\[\s*\])?)\s*\(?\s*%s\b|"
+                 r"(?<![\w.>])delete\s*(?:\[\s*\])?\s*%s\b|(?<![\w.>])return\b[^;]*\b%s\b|\b%s\s*\.\s*(?:release|reset)\s*\("
+                 % (n, n, n, n), seg):
+        return True
+    for m in re.finditer(r"([=,(])\s*(?:\([^()]*\)\s*)?&?\s*%s\s*[;,)]" % n, seg):
+        if m.group(1) == "(" and re.search(r"(?<![\w.>])(?:if|while|switch|sizeof|assert)\s*$", seg[:m.start()]):
+            continue                                 # if (p) / while (p) only looks at it
+        call = _c_call_of(seg, m.end() - 1, 0) if m.group(1) in "(," else None
+        if call and call.split("::")[-1] in C_NONOWNING:
+            continue                                 # strlen(p), readdir(dir): only looks at it
+        if m.group(1) == "=" and re.search(r"[=!<>]$", seg[:m.start()]):
+            continue                                 # p == q
+        return True
+    return False
+
+
+def _cpp_leak_checks(rel, text, s, funcs, out, cpp):
+    """Leaks C and C++ share: a pointer given new memory before the old memory was freed, memory asked for on every
+    turn of a loop but freed once, and directories / sockets / file descriptors that are never closed."""
+    def report(pos, kind, detail):
+        add(out, rel, _line(text, pos), kind, detail)
+    alloc = re.compile(r"(?<![\w.>&\]])([A-Za-z_]\w*)\s*=\s*(?:\([^()]*\)\s*)?(%s)" % CPP_ALLOC)
+    # macros that free or close something: FIND_RESTORE_HL -> { if (saved_hl) free(saved_hl); ... }
+    macros = {}
+    for mm in re.finditer(r"(?m)^[ \t]*#\s*define\s+([A-Za-z_]\w*)\b((?:[^\n]*\\\n)*[^\n]*)", text):
+        for fv in re.findall(r"(?:free|close|closedir|fclose|delete)\s*\(?\s*([A-Za-z_]\w*)", mm.group(2)):
+            macros.setdefault(fv, set()).add(mm.group(1))
+
+    def freed_by_macro(var, a, b):
+        return any(re.search(r"(?<![\w.>])%s\b" % re.escape(mac), s[a:b]) for mac in macros.get(var, ()))
+    deref = re.compile(r"(?:^|[;{}(,=?:])\s*\*+\s*$")         # *result = new ...: writing through a pointer, not giving it memory
+    for fname, params, b0, b1 in funcs:
+        body_s = s[b0:b1]
+        # 1 - the same pointer given new memory twice, with nothing freed in between
+        seen = {}
+        for m in alloc.finditer(s, b0, b1):
+            var = m.group(1)
+            if deref.search(s[_c_stmt_start(s, m.start(), b0):m.start()]):
+                continue
+            if var in seen and s[_c_stmt_start(s, m.start(), b0):m.start()].strip():
+                seen[var] = m.end()                  # `T *p = new ...` declares a new variable (a new block): nothing is overwritten
+                continue
+            if var in seen:
+                prev_end = seen[var]
+                between_a, between_b = prev_end, m.start()
+                guard = s[max(b0, m.start() - 120):m.start()]
+                v = re.escape(var)
+                retry = re.compile(r"\bif\s*\(\s*(?:!\s*%s|%s\s*==\s*(?:NULL|nullptr|0))\s*\)\s*\{?\s*$" % (v, v))
+                blk = _c_enclosing_block(s, m.start(), b0)
+                st = _c_stmt_start(s, m.start(), b0)
+                in_retry = bool(retry.search(s[max(b0, st - 80):st])) or (blk > b0 and bool(retry.search(s[max(b0, blk - 80):blk + 1])))
+                if re.search(r"(?m)^\s*#\s*(?:else|elif)\b", text[between_a:between_b]) or \
+                        re.search(r"[\w>&*]\s+\**\s*%s\s*[;=,]" % re.escape(var), s[between_a:between_b]):
+                    in_retry = True                  # #if ... #else, or declared again in a new block: not the same memory
+                if not _released(s, var, between_a, between_b) and not in_retry and not freed_by_macro(var, between_a, between_b) \
+                        and not re.search(r"\belse\b|\bcase\b|\bdefault\s*:", s[between_a:between_b]):
+                    report(m.start(), "c-leak-overwrite", "`%s` gets new memory here, but the memory it was given on line %d was never "
+                           "freed - that block is lost" % (var, _line(text, between_a)))
+            seen[var] = m.end()
+        # 2 - memory asked for on every turn of a loop and freed (at most) once
+        for lm in re.finditer(r"(?<![\w.>])(for|while)\s*\(", body_s):
+            lo = b0 + lm.end() - 1
+            lc = _match_close(s, lo)
+            k = lc + 1
+            while k < b1 and s[k].isspace():
+                k += 1
+            if k >= b1 or s[k] != "{":
+                continue
+            l0, l1 = k, _match_close(s, k)
+            for m in alloc.finditer(s, l0, l1):
+                var = m.group(1)
+                if deref.search(s[_c_stmt_start(s, m.start(), l0):m.start()]):
+                    continue
+                st = _c_stmt_start(s, m.start(), l0)
+                if s[st:m.start()].strip():
+                    continue                         # `char *p = malloc(...)` declared inside the loop: a new variable each turn
+                v = re.escape(var)
+                guard = re.compile(r"\bif\s*\(\s*(?:!\s*%s|%s\s*==\s*(?:NULL|nullptr|0))\s*\)\s*\{?\s*$" % (v, v))
+                blk = _c_enclosing_block(s, m.start(), l0)
+                if guard.search(s[max(l0, st - 80):st]) or (blk > l0 and guard.search(s[max(l0, blk - 80):blk + 1])):
+                    continue                         # created once: `if (!p) p = new ...`
+                if _released(s, var, l0, l1) or freed_by_macro(var, l0, l1) or re.search(r"\bbreak\b|\breturn\b|\bgoto\b", s[m.end():l1]):
+                    continue
+                if not re.search(r"(?<![\w.>])%s\b" % re.escape(var), s[b0:l0]):
+                    continue                         # not declared before the loop (a member or a global: someone else's job)
+                report(m.start(), "c-leak-loop", "`%s` gets new memory on every turn of this loop, but the memory from the turn before "
+                       "is never freed - only the last block can still be freed" % var)
+        # 3 - directories, sockets and file descriptors never closed (main(): the system closes them when it ends)
+        for m in [] if fname == "main" else re.finditer(r"(?<![\w.>])(?:(?:DIR\s*\*\s*)|(?:int\s+))?([A-Za-z_]\w*)\s*=\s*(opendir|fdopendir|socket|accept|accept4|open|"
+                             r"openat|creat|epoll_create1?|inotify_init1?|eventfd|timerfd_create|dup)\s*\(", body_s):
+            var, how = m.group(1), m.group(2)
+            pos = b0 + m.start()
+            closer = "closedir" if "dir" in how else "close"
+            if how == "open" and re.search(r"\.\s*$|->\s*$", s[pos - 3:pos]):
+                continue
+            rest_a = b0 + m.end()
+            if not (re.match(r"(?:DIR\s*\*|int\s)", m.group(0)) or re.search(r"(?<![\w.>])(?:DIR\s*\*\s*|int\s+|SOCKET\s+|auto\s+)%s\s*[;=,]"
+                                                                           % re.escape(var), s[b0:pos])):
+                continue                             # a member or global: it is closed somewhere else (often the destructor)
+            if re.search(r"(?<![\w.>])(?:%s|close|closedir|fclose)\s*\(\s*%s\b" % (closer, re.escape(var)), s[rest_a:b1]) or \
+                    _released(s, var, rest_a, b1):
+                continue
+            if not re.search(r"(?<![\w.>])%s\b" % re.escape(var), s[rest_a:b1]):
+                continue                             # never used at all: someone else's job (unused variable)
+            report(pos, "c-handle-leak", "`%s = %s(...)` is never closed with %s() - every call keeps one more %s open until the "
+                   "program runs out" % (var, how, closer, "directory" if "dir" in how else "file descriptor"))
+
+
+def check_cpp(rel, text):
+    out = []
+    s = _c_strip(text)
+    funcs = _cpp_functions(s)
+    classes = _cpp_classes(s)
+
+    def report(pos, kind, detail):
+        add(out, rel, _line(text, pos), kind, detail)
+    _cpp_leak_checks(rel, text, s, funcs, out, True)
+    for fname, params, b0, b1 in funcs:
+        body = s[b0:b1]
+        # ---------------------------------------------------------------- memory
+        # new[] / delete mismatch, malloc / delete, new / free
+        kinds = {}
+        for m in re.finditer(r"(?<![\w.>])([A-Za-z_]\w*)\s*=\s*(?:\([^()]*\)\s*|(?:static|reinterpret)_cast\s*<[^;<>]*>\s*\(\s*)?"
+                             r"(new\b\s*(?:\([^()]*\)\s*)?[\w:]+(?:\s*<[^;{}()]*?>)?(?:\s+[\w:]+(?:\s*<[^;{}()]*?>)?)*\s*\**\s*(\[)?|(?:std\s*::\s*)?(?:malloc|calloc|realloc|strdup)\s*\()",
+                             body):
+            kinds[m.group(1)] = "new[]" if m.group(3) else "new" if m.group(2).startswith("new") else "malloc"
+        for m in re.finditer(r"(?<![\w.>])[\w:]+(?:\s*<[^;{}()]*?>)?(?:\s+[\w:]+(?:\s*<[^;{}()]*?>)?)*\s*\*\s*([A-Za-z_]\w*)\s*=\s*new\b\s*[\w:]+(?:\s*<[^;{}()]*?>)?(?:\s+[\w:]+(?:\s*<[^;{}()]*?>)?)*\s*\**\s*(\[)?", body):
+            kinds[m.group(1)] = "new[]" if m.group(2) else "new"
+        for m in re.finditer(r"(?<![\w.>:])(delete\s*(\[\s*\])?|(?:std\s*::\s*)?free)\s*\(?\s*([A-Za-z_]\w*)\s*\)?\s*;", body):
+            var, how = m.group(3), ("delete[]" if m.group(2) else "delete" if m.group(1).startswith("delete") else "free")
+            got = kinds.get(var)
+            want = {"new[]": "delete[]", "new": "delete", "malloc": "free"}.get(got)
+            if want and how != want:
+                report(b0 + m.start(), "cpp-delete-mismatch", "`%s` came from %s but is given back with %s - it must be %s; the wrong "
+                       "one is undefined behaviour (crashes, corrupted memory, or only part of it freed)" % (var, got, how, want))
+        # std::thread that is never joined or detached: the program ends with std::terminate
+        for m in re.finditer(r"(?<![\w.>:])(?:std\s*::\s*)?(?:thread|jthread)\s+([A-Za-z_]\w*)\s*[({]", body):
+            if "jthread" in body[m.start():m.end()]:
+                continue
+            var = m.group(1)
+            rest = body[m.end():]
+            if re.search(r"\b%s\s*\.\s*(?:join|detach)\s*\(|std\s*::\s*move\s*\(\s*%s\s*\)|return\s+%s\b" % ((re.escape(var),) * 3), rest):
+                continue
+            report(b0 + m.start(), "cpp-thread-not-joined", "the thread `%s` is never joined or detached - when it goes out of scope the "
+                   "whole program stops with std::terminate()" % var)
+        # ---------------------------------------------------------------- STL
+        # erase(it) inside an iterator loop without taking the returned iterator
+        for lm in re.finditer(r"(?<![\w.>])for\s*\(\s*(?:auto|[\w:<>,\s]*iterator)\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_][\w.]*?)\s*\.\s*"
+                              r"(?:c?begin)\s*\(\s*\)\s*;([^;]*);([^)]*)\)", body):
+            it, cont, step = lm.group(1), lm.group(2), lm.group(4)
+            if not re.search(r"\+\+\s*%s|%s\s*\+\+" % (re.escape(it), re.escape(it)), step):
+                continue
+            k = b0 + lm.end()
+            while s[k].isspace():
+                k += 1
+            if s[k] != "{":
+                continue
+            l1 = _match_close(s, k)
+            for em in re.finditer(r"(?<![\w.>])%s\s*\.\s*erase\s*\(\s*%s\s*\)" % (re.escape(cont), re.escape(it)), s[k:l1]):
+                pos = k + em.start()
+                before = s[_c_stmt_start(s, pos, k):pos]
+                if re.search(r"\b%s\s*=\s*$" % re.escape(it), before):
+                    continue
+                after = s[k + em.end():l1]
+                if re.match(r"\s*;\s*(?:break|return\b[^;]*)\s*;", after):
+                    continue
+                report(pos, "cpp-erase-in-loop", "`%s.erase(%s)` makes `%s` invalid, then the loop does ++%s on it - undefined behaviour; "
+                       "write `%s = %s.erase(%s);` and only ++%s when nothing was erased" % (cont, it, it, it, it, cont, it, it))
+        # the same with a while loop: while (it != c.end()) { if (...) c.erase(it); ++it; }
+        for lm in re.finditer(r"(?<![\w.>])while\s*\(\s*([A-Za-z_]\w*)\s*!=\s*([A-Za-z_][\w.]*?)\s*\.\s*c?end\s*\(\s*\)\s*\)\s*\{", body):
+            it, cont = lm.group(1), lm.group(2)
+            k = b0 + lm.end() - 1
+            l1 = _match_close(s, k)
+            loop = s[k:l1]
+            if not re.search(r"(?:\+\+\s*%s|%s\s*\+\+)\s*;" % (re.escape(it), re.escape(it)), loop):
+                continue
+            for em in re.finditer(r"(?<![\w.>])%s\s*\.\s*erase\s*\(\s*%s\s*\)" % (re.escape(cont), re.escape(it)), loop):
+                pos = k + em.start()
+                if re.search(r"\b%s\s*=\s*$" % re.escape(it), s[_c_stmt_start(s, pos, k):pos]):
+                    continue
+                if re.match(r"\s*;\s*(?:break|return\b[^;]*)\s*;", loop[em.end():]):
+                    continue
+                inc = re.search(r"(?:\+\+\s*%s|%s\s*\+\+)\s*;" % (re.escape(it), re.escape(it)), loop[em.end():])
+                if not inc or re.search(r"\belse\b", loop[em.end():em.end() + inc.start()]):
+                    continue                         # erase in one branch, ++it only in the else branch: correct
+                report(pos, "cpp-erase-in-loop", "`%s.erase(%s)` makes `%s` invalid, then the loop does ++%s on it - undefined behaviour; "
+                       "write `%s = %s.erase(%s);` and only ++%s when nothing was erased" % (cont, it, it, it, it, cont, it, it))
+        # changing a container while a range-for walks over it
+        for lm in re.finditer(r"(?<![\w.>])for\s*\(\s*[^;:()]*?(?<!:):(?!:)\s*([A-Za-z_][\w.]*)\s*\)", body):
+            cont = lm.group(1)
+            k = b0 + lm.end()
+            while s[k].isspace():
+                k += 1
+            l1 = _match_close(s, k) if s[k] == "{" else s.find(";", k)
+            for mm in re.finditer(r"(?<![\w.>])%s\s*\.\s*(push_back|emplace_back|push_front|emplace_front|insert|emplace|erase|clear|"
+                                  r"resize|reserve|assign|pop_back|pop_front|shrink_to_fit)\s*\(" % re.escape(cont), s[k:l1]):
+                after = s[k + mm.end():l1]
+                if re.match(r"[^;]*;\s*(?:break|return\b[^;]*)\s*;", after):
+                    continue
+                report(k + mm.start(), "cpp-modify-in-range-for", "`%s.%s()` changes `%s` while the for-loop is still walking over it - "
+                       "the loop's hidden iterator becomes invalid (undefined behaviour)" % (cont, mm.group(1), cont))
+                break
+        # a reference / pointer / iterator into a vector kept across a call that can move the vector's memory
+        for rm in re.finditer(r"(?<![\w.>])(?:(?:const\s+)?auto\s*&|(?:const\s+)?[\w:<>]+\s*&|[\w:<>]+\s*\*|auto\s*\*|auto)\s*"
+                              r"([A-Za-z_]\w*)\s*=\s*(&\s*)?([A-Za-z_][\w.]*)\s*(\[[^\];]*\]|\.\s*(?:front|back|begin|end|data)\s*\(\s*\))\s*;",
+                              body):
+            ref, amp, cont, how = rm.group(1), rm.group(2), rm.group(3), rm.group(4)
+            decl = rm.group(0)
+            if not ("&" in decl.split(ref)[0] or "*" in decl.split(ref)[0] or "begin" in how or "end" in how or "data" in how or amp):
+                continue                             # a copy, not a reference
+            if not re.search(r"\b(?:std\s*::\s*)?vector\s*<[^;]*>\s*&?\s*%s\b|\bstd\s*::\s*string\s+%s\b" % (re.escape(cont), re.escape(cont)),
+                             s[max(0, b0 - 4000):b1]) and not re.search(r"\b(?:std\s*::\s*)?vector\s*<[^;]*>\s*%s\b" % re.escape(cont), s):
+                continue                             # only vectors (and strings) move their memory when they grow
+            rest_a = b0 + rm.end()
+            gm = re.search(r"(?<![\w.>])%s\s*\.\s*(push_back|emplace_back|insert|emplace|resize|reserve|assign|append|shrink_to_fit)\s*\(" %
+                           re.escape(cont), s[rest_a:b1])
+            if not gm:
+                continue
+            ga = rest_a + gm.end()
+            stmt_end = s.find(";", ga)
+            use = _uses_after(s, ref, stmt_end, b1)
+            if use is None:
+                continue
+            if re.search(r"(?<![\w.>])%s\s*=(?!=)" % re.escape(ref), s[rest_a:use]):
+                continue
+            report(use, "cpp-dangling-element-ref", "`%s` points into `%s`, but `%s.%s()` on line %d may have moved all of `%s` to new "
+                   "memory - `%s` now points at freed memory" % (ref, cont, cont, gm.group(1), _line(text, rest_a + gm.start()), cont, ref))
+        # std::remove / remove_if / unique whose result is thrown away
+        for m in re.finditer(r"(?:^|[;{}])\s*((?:std\s*::\s*)?(?:remove|remove_if|unique)\s*\()", body):
+            pos = b0 + m.start(1)
+            c = _match_close(s, b0 + m.end(1) - 1)
+            nargs = len(_c_args(s, b0 + m.end(1) - 1))
+            if nargs < (2 if "unique" in m.group(1) else 3):
+                continue                             # std::remove("file.txt") deletes a file - a different function
+            if re.match(r"\s*;", s[c + 1:c + 4]) and "std" in m.group(1) or re.match(r"\s*;", s[c + 1:c + 4]) and \
+                    re.search(r"\.\s*begin\s*\(", s[pos:c]):
+                report(pos, "cpp-remove-no-erase", "`%s...)` only moves the kept items to the front - the container keeps its old size and "
+                       "the unwanted items are still at the end; use `v.erase(std::remove(...), v.end());`"
+                       % re.sub(r"\s+", "", m.group(1)))
+        # i <= v.size() with v[i] in the body
+        for lm in re.finditer(r"(?<![\w.>])for\s*\([^;]*;\s*([A-Za-z_]\w*)\s*<=\s*([A-Za-z_][\w.]*)\s*\.\s*(?:size|length)\s*\(\s*\)\s*;", body):
+            i, cont = lm.group(1), lm.group(2)
+            cl = _match_close(s, b0 + body.index("(", lm.start()))
+            k = cl + 1
+            while s[k].isspace():
+                k += 1
+            l1 = _match_close(s, k) if s[k] == "{" else s.find(";", k)
+            if re.search(r"\b%s\s*(?:<|==|!=)\s*%s\s*\.\s*(?:size|length)\s*\(" % (re.escape(i), re.escape(cont)), s[k:l1 + 1]):
+                continue                             # every read is guarded: if (i < s.size() && s[i] ...)
+            if re.search(r"(?<![\w.>])%s\s*\[\s*%s\s*\]|%s\s*\.\s*at\s*\(\s*%s\s*\)" % (re.escape(cont), re.escape(i), re.escape(cont), re.escape(i)),
+                         s[k:l1 + 1]):
+                report(b0 + lm.start(), "cpp-index-past-end", "`%s <= %s.size()` lets `%s` reach size(), one past the last item - "
+                       "%s[%s] then reads memory that is not part of it" % (i, cont, i, cont, i))
+        # v.size() - 1 in a loop condition: when v is empty this is a huge number, not -1
+        for lm in re.finditer(r"(?<![\w.>])for\s*\(([^;]*);\s*[A-Za-z_]\w*\s*<=?\s*([A-Za-z_][\w.]*)\s*\.\s*(?:size|length)\s*\(\s*\)\s*-\s*\d+\s*;", body):
+            cont = lm.group(2)
+            if re.search(r"\b(?:DenseIndex|Index|ptrdiff_t|ssize_t|Eigen::Index|qsizetype|Py_ssize_t)\b", lm.group(1)):
+                continue                             # a signed size type (Eigen, Qt): size() - 1 is really -1 there
+            before = s[b0:b0 + lm.start()]
+            c_ = re.escape(cont)
+            if re.search(r"%s\s*\.\s*(?:empty\s*\(\s*\)|size\s*\(\s*\)\s*(?:==|<|<=|>|>=|!=)\s*\d)|\d\s*(?:<|<=|>|>=|==|!=)\s*%s\s*\.\s*size"
+                         % (c_, c_), before):
+                continue
+            if re.search(r"%s\s*(?:\[\s*%s\s*\.\s*size\s*\(\s*\)\s*-|\.\s*(?:back|front)\s*\(|\[\s*0\s*\])" % (c_, c_), s[b0:b0 + lm.start()]):
+                continue                             # it already read the last / first item: the code assumes it is not empty
+            if "." in cont or not re.search(r"(?<![\w.>])%s\s*[,)=;{(]" % c_, "(" + params + ")") and not re.search(
+                    r"[\w>&*]\s+&?%s\s*[;={(]" % c_, s[b0:b0 + lm.start()]):
+                continue                             # a member: classes usually keep their own lists from being empty
+            report(b0 + lm.start(), "cpp-size-minus-one", "`%s.size() - 1` - size() is unsigned, so when `%s` is empty this is about "
+                   "18 quintillion, not -1, and the loop runs far past the end" % (cont, cont))
+        # c_str() / string_view of a temporary string
+        for m in re.finditer(r"(?<![\w.>])(?:const\s+)?(?:char\s*\*|auto\s*\*?|std\s*::\s*string_view|string_view)\s*([A-Za-z_]\w*)\s*=\s*([^;]+?)\s*;",
+                             body):
+            var, expr = m.group(1), m.group(2)
+            temp = re.match(r"(.+)\.\s*(?:c_str|data)\s*\(\s*\)$", expr) if "char" in m.group(0) or "auto" in m.group(0) else None
+            src = temp.group(1).strip() if temp else (expr.strip() if "string_view" in m.group(0) else None)
+            if not src:
+                continue
+            if re.search(r"(?:std\s*::\s*)?(?:to_string|to_wstring|string)\s*\(|\.\s*substr\s*\(|\+\s*[\w\"]|^\(.*\+.*\)$", _c_top_level(src)
+                         if not src.startswith("(") else src) or re.match(r"(?:std\s*::\s*)?(?:to_string|string)\s*\(", src):
+                if _uses_after(s, var, b0 + m.end(), b1) is not None:
+                    report(b0 + m.start(), "cpp-dangling-cstr", "`%s` points into a temporary string that is destroyed at the end of this "
+                           "line - every later use of `%s` reads freed memory" % (var, var))
+        # using a variable after std::move gave its contents away
+        for m in re.finditer(r"std\s*::\s*move\s*\(\s*([A-Za-z_]\w*)\s*\)", body):
+            var = m.group(1)
+            pos = b0 + m.start()
+            st = _c_stmt_start(s, pos, b0)
+            if re.search(r"\breturn\b", s[st:pos]) or re.search(r"&&\s*%s\s*(?:[,)]|$)" % re.escape(var), params):
+                continue                             # a return, or a move constructor / assignment taking it apart on purpose
+            if re.search(r"\b(?:if|while)\s*\([^;{}]*$", s[st:pos]):
+                continue                             # if (!insert(std::move(x))) - it is only taken when the insert works
+            if not re.search(r"(?<![\w.>:])(?:[\w:<>]+\s*[&*]?\s+|auto\s*&?\s*)%s\s*[=;({]|[(,]\s*(?:const\s+)?[\w:<>]+\s*&?&?\s*%s\s*[,)=]"
+                             % (re.escape(var), re.escape(var)), s[b0 - 400 if b0 > 400 else 0:pos] + " (" + params + ")"):
+                continue                             # a member or global: moved-from members are often refilled elsewhere
+            end = s.find(";", pos)
+            blk = _c_enclosing_block(s, pos, b0)
+            blk_end = _match_close(s, blk) if blk >= 0 else b1
+            loop = _c_block_head(s, blk, b0) in ("for", "while", "do") if blk >= 0 else False
+            use = None
+            for um in re.finditer(r"(?<![\w.>:])%s\b" % re.escape(var), s[end:blk_end]):
+                a = end + um.start()
+                if re.search(r"(?m)^\s*#\s*(?:else|elif)\b", text[end:a]):
+                    break                            # #if ... #else: the use is in the other branch
+                if re.search(r"\b(?:break|return|continue|throw)\b[^;]*;\s*(?:\}\s*)*(?:case\b[^:]*|default\s*):", s[end:a]):
+                    break                            # switch: moved in one case, used in another case that never runs after it
+                aft = s[end + um.end():end + um.end() + 30]
+                if re.match(r"\s*(?:=(?!=)|\.\s*(?:clear|assign|reset|emplace|swap)\s*\()", aft):
+                    break                            # refilled before it is read: fine
+                if re.match(r"\s*\.\s*(?:empty|size|length|capacity|get_size|get_capacity|is_empty|isEmpty|~)\b", aft) \
+                        or re.search(r"(?:DoNotOptimize|UNUSED|\(void\))\s*\(?\s*$", s[end:a]):
+                    continue
+                use = a
+                break
+            if use is not None and not loop:
+                report(use, "cpp-use-after-move", "`%s` is used after `std::move(%s)` on line %d gave its contents away - it is now in an "
+                       "unspecified (usually empty) state" % (var, var, _line(text, pos)))
+        # sort / set comparators that answer true for equal items
+        for m in re.finditer(r"(?<![\w.>])(?:std\s*::\s*)?(sort|stable_sort|partial_sort|nth_element|make_heap|priority_queue|set|map|"
+                             r"lower_bound|upper_bound|equal_range|binary_search|max_element|min_element)\b[^;]*?\[[^\]]*\]\s*\(([^)]*)\)\s*"
+                             r"(?:->\s*bool\s*)?\{\s*return\s+([^;]+);", body):
+            ret = m.group(3)
+            if re.search(r"(?<![<>=!])(<=|>=)(?![=<>])", _c_top_level(ret)) and not re.search(r"&&|\|\||\?", ret):
+                report(b0 + m.start(), "cpp-sort-nonstrict", "the comparator returns `%s` - it says true for two equal items, which breaks "
+                       "std::%s's rules (strict weak ordering): it can crash or run past the end; use < or >"
+                       % (re.sub(r"\s+", " ", ret).strip()[:40], m.group(1)))
+        # std::accumulate with an int start value over floating-point numbers
+        for m in re.finditer(r"(?<![\w.>])(?:std\s*::\s*)?accumulate\s*\(\s*([A-Za-z_][\w.]*)\s*\.\s*c?begin\s*\(\s*\)\s*,[^,]+,\s*(-?\d+)\s*[,)]", body):
+            cont, init = m.group(1), m.group(2)
+            if re.search(r"\b(?:std\s*::\s*)?(?:vector|array|list|deque|valarray)\s*<\s*(?:const\s+)?(?:double|float|long\s+double)\s*[,>][^;]*\b%s\b"
+                         % re.escape(cont), s):
+                report(b0 + m.start(), "cpp-accumulate-int", "std::accumulate starts from the int `%s`, so the running total is an int "
+                       "and every number of `%s` is cut to a whole number; start from `%s.0`" % (init, cont, init))
+        # map[key] used only to look: it quietly inserts the key
+        for m in re.finditer(r"(?<![\w.>])(?:if|while)\s*\(\s*!?\s*([A-Za-z_][\w.]*)\s*\[([^\]]+)\]\s*(\)|==|!=|>|<)", body):
+            cont = m.group(1)
+            if re.search(r"\b(?:std\s*::\s*)?(?:unordered_)?map\s*<[^;]*>\s*&?\s*%s\b" % re.escape(cont), s):
+                report(b0 + m.start(), "cpp-map-index-lookup", "`%s[%s]` inside a check inserts `%s` with an empty value when it is "
+                       "missing; use %s.find() or %s.count() / contains() to only look" % (cont, m.group(2).strip(), m.group(2).strip(),
+                                                                                          cont, cont))
+    # ---------------------------------------------------------------- classes
+    for cname, c in classes.items():
+        b0, b1 = c["body"]
+        # owns memory from `new` but has no destructor to give it back
+        if c["pointers"] and not c["dtor"]:
+            for p in c["pointers"]:
+                nm = re.search(r"(?<![\w.>])(?:this\s*->\s*)?%s\s*(?:\(|=)\s*new\b" % re.escape(p), s[b0:b1]) or \
+                    re.search(r"%s\s*::\s*[^;{]*\{[^}]*?\b%s\s*=\s*new\b|%s\s*\(\s*\)\s*:[^{]*\b%s\s*[({]\s*new\b"
+                              % (re.escape(cname), re.escape(p), re.escape(cname), re.escape(p)), s)
+                if nm:
+                    report(b0 + 1 if nm.re.pattern.startswith("(?<!") else nm.start(), "cpp-no-destructor",
+                           "class %s gets memory with `new` for `%s`, but has no destructor (~%s) - that memory is lost every time a "
+                           "%s is destroyed" % (cname, p, cname, cname))
+                    break
+    return out
+
+
+def cpp_project_checks(texts):
+    """A base class with virtual functions but no virtual destructor, whose objects are deleted through a base pointer -
+    the class is usually in a header and the `new Derived` / delete in a .cpp file, so this looks at the whole project."""
+    out = []
+    cpp = {r: t for r, t in texts.items() if r.lower().endswith((".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".ino"))
+           or (r.lower().endswith(".h") and CPP_MARK.search(t))}
+    stripped = {r: _c_strip(t) for r, t in cpp.items()}
+    classes = {}
+    for r, s in stripped.items():
+        for name, c in _cpp_classes(s).items():
+            classes.setdefault(name, (r, c))
+    every = "\n".join(stripped.values())
+    for cname, (r, c) in classes.items():
+        if not c["virtual"] or c["dtor"] == "virtual" or c["final"]:
+            continue
+        chain, todo, inherited = set(), list(c["base"]), False
+        while todo:
+            b = todo.pop()
+            if b in chain:
+                continue
+            chain.add(b)
+            if b not in classes or classes[b][1]["dtor"] == "virtual":
+                inherited = True                     # the base has a virtual destructor (or is not ours to see): ours is virtual too
+                break
+            todo += classes[b][1]["base"]
+        if inherited:
+            continue
+        kids = [k for k, (_, v) in classes.items() if cname in v["base"]]
+        if not kids:
+            continue
+        k = "|".join(map(re.escape, kids))
+        use = None
+        for ur, us in stripped.items():
+            use = re.search(r"(?<![\w:])%s\s*\*\s*[A-Za-z_]\w*\s*=\s*new\s+(?:%s)\b|(?:std\s*::\s*)?(?:unique_ptr|shared_ptr)\s*<\s*%s\s*>"
+                            r"[^;]*?(?:make_unique|make_shared|new)\s*<?\s*(?:%s)\b|(?:std\s*::\s*)?(?:unique_ptr|shared_ptr)\s*<\s*%s\s*>\s*>"
+                            r"[^;]*;[^}]*?(?:make_unique|make_shared)\s*<\s*(?:%s)\s*>" % (re.escape(cname), k, re.escape(cname), k,
+                                                                                         re.escape(cname), k), us)
+            if use:
+                break
+        if not use or not re.search(r"(?<![\w.>])delete\b|unique_ptr|shared_ptr", every):
+            continue
+        s = stripped[r]
+        add(out, r, _line(cpp[r], c["body"][0]), "cpp-no-virtual-dtor",
+            "class %s has virtual functions but no virtual destructor, and a %s is deleted through a %s pointer (%s line %d) - only "
+            "~%s runs, so the %s part is never cleaned up" % (cname, kids[0], cname, ur, _line(cpp[ur], use.start()), cname, kids[0]))
+    return out
+
+
+C_TEST_FILE = re.compile(r"(?i)(^|/)(?:test[_-]?\w*|\w*[_-]tests?)\.(?:[ch]|cpp|cc|cxx|hpp)$|(^|/)\w*_?test\.(?:[ch]|cpp|cc|cxx|hpp)$")
 
 
 def check(root):
@@ -4816,7 +5410,7 @@ def check(root):
     for rel, size in project.files.items():
         ext = rel.rsplit(".", 1)[-1].lower() if "." in rel else ""
         if ext not in ("py", "js", "mjs", "cjs", "jsx", "ts", "tsx", "html", "htm", "css", "json", "md", "markdown", "vue", "svelte", "c", "h",
-                       "ino") \
+                       "ino", "cpp", "cc", "cxx", "hpp", "hh", "hxx") \
                 or size > MAX_SIZE or rel.endswith((".min.js", ".min.css", ".d.ts")) or posixpath.basename(rel) in ("package-lock.json",):
             continue
         try:
@@ -4855,15 +5449,23 @@ def check(root):
                 found += check_json(rel, text, project.root, files)
             elif ext in ("md", "markdown"):
                 found += check_md(rel, text, files, slugs_of)
+            elif ext == "h" and not test and CPP_MARK.search(text):
+                found += check_cpp(rel, text)          # a C++ header
             elif ext in ("c", "h") and not test and not C_TEST_FILE.search(rel):
                 found += check_c(rel, text, c_assert_on)
-            if ext in ("ino", "c", "h") and not test and not C_TEST_FILE.search(rel) and EMB_MARK.search(text) and not VENDOR_HAL.search(rel):
+                cs = _c_strip(text)
+                _cpp_leak_checks(rel, text, cs, _c_functions(cs), found, False)
+            elif ext in ("cpp", "cc", "cxx", "hpp", "hh", "hxx", "ino") and not test and not C_TEST_FILE.search(rel):
+                found += check_cpp(rel, text)
+            if ext in ("ino", "c", "h", "cpp", "cc", "cxx", "hpp") and not test and not C_TEST_FILE.search(rel) and EMB_MARK.search(text) \
+                    and not VENDOR_HAL.search(rel):
                 found += check_embedded(rel, text, ioc_dirs)
         except Exception as e:                      # one odd file must never stop the whole check
             print("  (skipped %s: %s)" % (rel, type(e).__name__))
             continue
     try:
         found += check_embedded_project(texts)
+        found += cpp_project_checks({r: t for r, t in texts.items() if not TEST_PATH.search(r)})
         found += c_include_guards(texts)
     except Exception as e:
         print("  (C include-guard check skipped: %s)" % type(e).__name__)
