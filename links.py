@@ -119,6 +119,51 @@ def from_public_dir(pairs, page, raw, exists):
     return False
 
 
+# A server route that hands out files under a prefix:  @app.get("/static/{path:path}"),  app.mount("/static", ...),
+# app.use("/static", express.static(...)),  static_url_path="/static".  The page then asks for /static/x and the
+# server answers from a folder of its own choosing - usually the page's own folder or one above it.
+SERVE_ROUTE = re.compile(r"""@\w+(?:\.\w+)*\.(?:get|route|api_route)\(\s*['"](/[\w.-]+(?:/[\w.-]+)*)/[{<]"""
+                         r"""|\.mount\(\s*['"](/[\w.-]+(?:/[\w.-]+)*)['"]"""
+                         r"""|\.use\(\s*['"](/[\w.-]+(?:/[\w.-]+)*)['"]\s*,\s*(?:express|serve)[\w.]*[Ss]tatic"""
+                         r"""|static_url_path\s*=\s*['"](/[\w.-]+(?:/[\w.-]+)*)['"]""")
+SERVER_EXT = ("py", "js", "mjs", "cjs", "ts")
+
+
+def served_prefixes(project):
+    out = set()
+    for rel in project.files:
+        if rel.rsplit(".", 1)[-1].lower() not in SERVER_EXT or "node_modules/" in rel or project.files[rel] > 3_000_000:
+            continue
+        try:
+            text = (project.root / rel).read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        for m in SERVE_ROUTE.finditer(text):
+            p = next(g for g in m.groups() if g)
+            if p.strip("/"):
+                out.add(p.rstrip("/"))
+    return out
+
+
+def from_served_route(prefixes, page, raw, exists):
+    """/static/fonts/a.woff2 on web/app.css, with a server route for /static: the file is web/fonts/a.woff2."""
+    raw = raw.replace("\\", "/")
+    if not raw.startswith("/"):
+        return False
+    for p in prefixes:
+        if not raw.startswith(p + "/"):
+            continue
+        rest = raw[len(p) + 1:]
+        d = posixpath.dirname(page)
+        while True:
+            if exists(posixpath.join(d, rest) if d else rest):
+                return True
+            if not d:
+                break
+            d = posixpath.dirname(d)
+    return False
+
+
 def tag_before(text, pos):
     i = text.rfind("<", 0, pos)
     if i < 0:
@@ -140,6 +185,7 @@ def check(root):
     exists_ci = lambda p: p.lower() in lower
     packages = declared_packages(root)
     public = vite_public_dirs(project)
+    served = served_prefixes(project)
     out = []
     pages = 0
     for rel, size in files.items():
@@ -176,6 +222,8 @@ def check(root):
                 continue
             if public and from_public_dir(public, rel, raw, exists):
                 continue                                   # served from the Vite public folder at the site root
+            if served and from_served_route(served, rel, raw, exists):
+                continue                                   # a server route hands out this folder under that prefix
             ci = dedupe.resolve(project, r, exists_ci)
             if ci:
                 real = lower[ci[0][0].lower()]

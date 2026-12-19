@@ -278,9 +278,19 @@ def _const_text(node):
     return ""
 
 
-def _harmless(parts, assigned=None, depth=0):
+UPPER_NAME = re.compile(r"^_*[A-Z][A-Z0-9_]*$")
+
+
+def _harmless(parts, assigned=None, depth=0, resolver=None, loop_safe=()):
     """Every inserted value is a constant, a number cast, or an UPPER_CASE setting - nothing a visitor controls."""
+    again = lambda ps: _harmless(ps, assigned, depth + 1, resolver, loop_safe)
     for p in parts:
+        if isinstance(p, ast.Name) and p.id in loop_safe:
+            continue                        # for column in ("domain", "external_id"): only those fixed words
+        if isinstance(p, ast.Name) and resolver and depth < 3:
+            r = resolver(p)
+            if r is not p and r is not None and again(_dynamic_str(r) or [r]):
+                continue                    # marks = ",".join("?" * n) earlier in the same function
         if isinstance(p, ast.Name) and assigned and depth < 2 and len(assigned.get(p.id, [])) == 1 and \
                 _harmless([assigned[p.id][0]], assigned, depth + 1):
             continue
@@ -288,10 +298,26 @@ def _harmless(parts, assigned=None, depth=0):
             continue
         if isinstance(p, ast.Name) and (p.id.isupper() or p.id in ("placeholders", "qmarks", "columns", "cols", "table", "tbl", "fields")):
             continue
-        if isinstance(p, ast.Call) and _dotted(p.func) in ("int", "float", "len", "bool", "str.join") or \
-                isinstance(p, ast.Call) and isinstance(p.func, ast.Attribute) and p.func.attr == "join" and \
-                isinstance(p.func.value, ast.Constant) and set(str(p.func.value.value)) <= set(", ?%s"):
+        if isinstance(p, ast.Attribute) and UPPER_NAME.match(p.attr):
+            continue                        # self._CURRENT_CTE: a fixed piece of SQL kept on the class
+        if isinstance(p, ast.Subscript) and (isinstance(p.value, ast.Name) and UPPER_NAME.match(p.value.id) or
+                                             isinstance(p.value, ast.Attribute) and UPPER_NAME.match(p.value.attr)):
+            continue                        # _USAGE_LOG_COLUMN[provider]: picked from a fixed table
+        if isinstance(p, ast.BinOp) and isinstance(p.op, ast.Mult) and \
+                (isinstance(p.left, ast.Constant) and isinstance(p.left.value, str) or isinstance(p.right, ast.Constant) and isinstance(p.right.value, str)):
+            continue                        # "?" * len(ids)
+        if isinstance(p, ast.Call) and _dotted(p.func) in ("int", "float", "len", "bool"):
             continue
+        if isinstance(p, ast.Call) and isinstance(p.func, ast.Attribute) and p.func.attr == "join" and \
+                isinstance(p.func.value, ast.Constant) and set(str(p.func.value.value)) <= set(", ?%s") and len(p.args) == 1 and \
+                (isinstance(p.args[0], ast.BinOp) and isinstance(p.args[0].op, ast.Mult) or
+                 isinstance(p.args[0], ast.Name) and p.args[0].id in ("placeholders", "qmarks", "marks", "columns", "cols", "fields")):
+            continue                        # ",".join("?" * n) / ", ".join(placeholders)
+        if isinstance(p, ast.Call) and isinstance(p.func, ast.Attribute) and p.func.attr == "join" and \
+                isinstance(p.func.value, ast.Constant) and len(p.args) == 1 and \
+                isinstance(p.args[0], (ast.GeneratorExp, ast.ListComp)) and depth < 3 and \
+                again(_dynamic_str(p.args[0].elt) or [p.args[0].elt]):
+            continue                        # " OR ".join("(kind = ? AND value = ?)" for _ in chunk)
         return False
     return True
 
@@ -333,6 +359,16 @@ def check_python(rel, text):
         while p is not None and not isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef)):
             p = parent.get(p)
         return p or tree
+    loop_safe = set()                                 # (scope, name) of a for-loop over a fixed list of words
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.For, ast.AsyncFor)) and isinstance(n.iter, (ast.Tuple, ast.List, ast.Set)) and n.iter.elts:
+            elts = n.iter.elts
+            if isinstance(n.target, ast.Name) and all(isinstance(e, ast.Constant) for e in elts):
+                loop_safe.add((scope_of(n), n.target.id))
+            elif isinstance(n.target, ast.Tuple) and all(isinstance(e, ast.Tuple) and len(e.elts) == len(n.target.elts) for e in elts):
+                for i, t in enumerate(n.target.elts):
+                    if isinstance(t, ast.Name) and all(isinstance(e.elts[i], ast.Constant) for e in elts):
+                        loop_safe.add((scope_of(n), t.id))
     scoped = {}                                       # (scope, name) -> [(line, kind, value)]  kind: "=" or "+="
     for n in ast.walk(tree):
         if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
@@ -401,7 +437,10 @@ def check_python(rel, text):
             if last in ("execute", "executemany", "executescript", "raw", "text", "read_sql", "read_sql_query", "exec_driver_sql", "query") and args:
                 q = resolve(args[0], node)
                 parts = _dynamic_str(q)
-                if parts and SQL_WORDS.search(_const_text(q)) and not _harmless(parts, assigned):
+                sc = scope_of(node)
+                safe_here = {nm for (scp, nm) in loop_safe if scp is sc}
+                if parts and SQL_WORDS.search(_const_text(q)) and \
+                        not _harmless(parts, assigned, resolver=lambda x: resolve(x, node), loop_safe=safe_here):
                     t = tainted or any(tainted_expr(p, at=node) for p in parts)
                     add(out, rel, line, "sec-sql-injection", "`%s(...)` with %s" % (last, src(args[0])[:50]), alarm=bool(t))
             # --- shell commands
@@ -523,7 +562,7 @@ def check_python_routes(rel, text, tree):
     out = []
     src = _source_getter(text)
     global_hook = bool(re.search(r"@\w+\.before_(app_)?request|APIRouter\([^)]*dependencies\s*=|FastAPI\([^)]*dependencies\s*=|"
-                                 r"include_router\([^)]*dependencies\s*=|add_middleware\(\s*\w*(Auth|JWT|Session)", text))
+                                 r"include_router\([^)]*dependencies\s*=|add_middleware\(\s*[\w.]*(?i:auth|jwt|session|guard|login)", text))
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.decorator_list:
             route, method_change, path = None, False, ""
@@ -900,7 +939,27 @@ def check_js(rel, text):
     for m in re.finditer(r"""\bjwt\.sign\s*\([^,]+,\s*(['"])([^'"]{1,200})\1""", text):
         add(out, rel, _line(text, m.start()), "sec-hardcoded-password", "jwt.sign(..., \"%s...\") - the signing secret is in the code" % m.group(2)[:3])
     out += check_js_routes(rel, text, code)
-    return out
+    return fold_html_builders(rel, text, out)
+
+
+ESC_HELPER = re.compile(r"(?:function\s+|(?:const|let|var)\s+)(esc\w*|escape\w*|html[Ee]scape\w*|sanitize\w*)\s*(?:\(|=)")
+
+
+def fold_html_builders(rel, text, out):
+    """A page that draws every screen with innerHTML and has its own escape helper (escHtml) gives 100+ identical
+    'decision' lines.  Keep every alarm (visitor text reaching it), fold the rest into one line for the file."""
+    plain = [f for f in out if f["kind"] == "sec-xss" and not f["alarm"] and "innerHTML" in f["detail"]]
+    if len(plain) < 10:
+        return out
+    helpers = set(ESC_HELPER.findall(text))
+    uses = sum(len(re.findall(r"\b%s\s*\(" % re.escape(h), text)) - 1 for h in helpers)
+    if not helpers or uses < len(plain) // 2:
+        return out
+    first = min(f["line"] for f in plain)
+    keep = [f for f in out if f not in plain]
+    add(keep, rel, first, "sec-xss", "`.innerHTML` in %d places - the file escapes values with its own %s() (%d uses); "
+        "check that every value from outside goes through it" % (len(plain), "/".join(sorted(helpers)), uses))
+    return keep
 
 
 def check_js_routes(rel, text, code):

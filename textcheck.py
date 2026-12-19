@@ -407,7 +407,10 @@ def analyse_file(rel, text, ext):
                 add(r["id"], r["conf"], m.start(), m.end(), m.group(0), r["blunt"](m), repl, r["fix"])
         for s, e, says, why in date_problems(joined):
             add("impossible-date", "high", s, e, says, why)
-        if len(joined.split()) >= (6 if page else 4) and MID_END.search(joined) and not joined.rstrip().endswith(":"):
+        first_raw = orig_lines[para[0][0] - 1] if para and para[0][0] - 1 < len(orig_lines) else ""
+        next_raw = orig_lines[para[-1][0]] if para and para[-1][0] < len(orig_lines) else ""
+        list_goes_on = bool(LIST_MARK.match(first_raw) and LIST_MARK.match(next_raw))   # "- a, or" + "- b": the list finishes it
+        if len(joined.split()) >= (6 if page else 4) and MID_END.search(joined) and not joined.rstrip().endswith(":") and not list_goes_on:
             m = MID_END.search(joined)
             add("ends-mid-thought", "medium", m.start(), len(joined), joined[-50:],
                 "This text stops on '%s' - a word that always needs something after it. The sentence is unfinished." % m.group(1))

@@ -407,6 +407,7 @@ def check(root, log=print):
             return []
         srv, port = pixelcheck.serve(site)
         found = {}
+        served = links.served_prefixes(links.dedupe.Project(str(root)))    # @app.get("/static/{path}") hands out a folder
         try:
             with sync_playwright() as pw:
                 browser = pw.chromium.launch()
@@ -462,6 +463,8 @@ def check(root, log=print):
                             key = (kind, msg, f or prefix + page_path, ln)
                             found.setdefault(key, [pile, h, []])[2].append(prefix + page_path)
                     for p, status, kind in missing:
+                        if served and links.from_served_route(served, page_path, "/" + p.lstrip("/"), lambda x: (site / x).is_file()):
+                            continue        # the test server knows nothing of the app's own /static route; the file is there
                         key = ("page-missing-file", "%s (%s, answer %d)" % (p, kind, status), prefix + page_path,
                                line_of(site / page_path, p))
                         found.setdefault(key, ["decision", "", []])[2].append(prefix + page_path)

@@ -26,6 +26,7 @@ import io
 import json
 import os
 import pickle
+import collections
 import re
 import shutil
 import subprocess
@@ -86,6 +87,8 @@ JOINED = {"noone": "no one", "alot": "a lot", "eachother": "each other", "infact
 
 # Words that are normal in code but missing from an everyday English dictionary.
 TECH_WORDS = set("""
+hoas ddos fintech inode inodes spamtrap spamtraps tarpit tarpits prober probers heic docx xlsx pptx incl compat misc hashtag hashtags versa zelle gmaps sucuri mobi
+odata captcha captchas vendored vendoring errored crypto collab tokenised tokenized noreply profiler profilers aggregator aggregators hvac cpa mgmt venmo tagline taglines myaccount pyproject polyline polylines ctas
 emoji emojis cve cves proto protobuf wildfly printf sprintf snprintf fprintf tidb quarkus rcue noreferrer noopener nofollow newline newlines whoami noop helvetica arial jsdom undici errmsg servlet servlets jbang stdio jittering jittered dagster textbox textboxes weblate mvn jboss liquibase recaptcha mariadb totp javadoc javadocs cncf asciidoc asciidoctor monospace keycloak
 nsis blit blits blitted blitting zoomies uvicorn diff diffs diffed diffing webhook webhooks
 tech app apps cert certs onboard onboarded onboarding clicky clickier
@@ -128,6 +131,33 @@ thumbnail thumbnails tooltip lightbox carousel accordion tabs tab navbar footer 
 # ----------------------------------------------------------------------------
 
 NAME_WORD = re.compile(r"[A-Z][a-z\u00c0-\u017f]+")
+
+
+# Small words that only another language uses: a line full of them is Spanish / French / Italian / Portuguese /
+# German text (an email template, a reply-detection list) - its words are not English typos.
+FOREIGN_SMALL = set("""
+el los las del que y en una por para con es se lo su al pero mas más está usted nos quiero queremos deseo recibir correo correos gracias
+le les des du et est pas une pour avec vous nous qui ne dans sur ce cette je merci votre vos très
+il gli di che non per ti mi più sono della degli grazie
+os não um uma você obrigado
+der die das und ist nicht ein eine mit für sie ich zu den dem bitte danke
+""".split())
+FOREIGN_SMALL |= set("pas par mais depuis sous chez aujourd".split())
+ENGLISH_SMALL = set("the and is are to of for with you we this that it in on not be or an as at by from your our was have has will can".split())
+ACCENTED = re.compile(r"[áéíóúñàèìòùçãõâêîôûäöüßœ¿¡]", re.I)
+
+
+def looks_foreign(text):
+    words = [w.lower() for w in re.findall(r"[^\W\d_]+", text)]
+    if not words:
+        return False
+    foreign = sum(1 for w in words if w in FOREIGN_SMALL)
+    english = sum(1 for w in words if w in ENGLISH_SMALL)
+    if ACCENTED.search(text) and foreign >= 1 and foreign >= english:
+        return True
+    if sum(1 for w in set(words) if ACCENTED.search(w)) >= 2:
+        return True                                   # "farmacia, mayorista, panadería, clínica": a Spanish list
+    return foreign >= 2 and foreign > english
 
 
 def looks_like_name(line, col, word):
@@ -460,6 +490,12 @@ def iter_words(src, start, end, kind, flag):
             continue
         if (prev and prev.isalpha() and ord(prev) > 127) or (nxt and nxt.isalpha() and ord(nxt) > 127):
             continue                                    # part of a word with accents (Priorität, exécution): not English
+        if prev in "*_" and re.search(r"[A-Za-z][*_]{1,2}$", seg[max(0, a - 3):a]):
+            continue                                    # **C**ontext: the rest of a word whose first letter is bold
+        if prev == "|" or nxt == "|" or nxt == "?" and b + 1 < len(seg) and seg[b + 1] not in " \t\n'\"`)]}":
+            continue                                    # janvier|fevrier, gerante?s : a piece of a regular expression
+        if prev == "-" and re.search(r"(?:^|[^\w])(?:python|py|node|npm|pip|go|ruby|php|lib)-$", seg[max(0, a - 8):a], re.I):
+            continue                                    # python-jobspy, node-fetch: a package name
         if prev == "-" and (a < 2 or not seg[a - 2].isalnum()):
             continue                                    # a command-line option: -Dquickly, -Xmx, -verbose
         if nxt and (nxt in "_/\\@=(" or nxt.isdigit()):
@@ -869,18 +905,29 @@ def run_check(root, extra_allow=()):
             ln = bisect.bisect_right(starts, off)
             col = off - starts[ln - 1]
             line_text = text[starts[ln - 1]:starts[ln] - 1 if ln < len(starts) else len(text)].rstrip("\r\n")
+            near = text[starts[max(0, ln - 2)]:starts[ln + 1] if ln + 1 < len(starts) else len(text)]
+            if looks_foreign(line_text) or looks_foreign(near) and not re.search(r"\b(?:the|and|is|are|with|you)\b", line_text, re.I):
+                continue              # "Non ti interessa? Rispondi pure" - Italian, not English typos
             if w[0].isupper() and looks_like_name(line_text, col, w):
                 continue              # [Marek Posolda](...), Stan Silvert, "* Appier" in a list of companies
             if re.search(r"[\"\u201c\u2018']%s[\"\u201d\u2019']" % re.escape(w), line_text[max(0, col - 1):col + len(w) + 1]) \
                     and k == "prose":
-                conf = "medium"       # use the formal "usted" form: a quoted word may be a foreign word or a label - report, never auto-fix
+                conf = "medium"       # a quoted word may be a foreign word or a label - report, never auto-fix
             lo = max(0, col - 35)
             snippet = line_text[lo:col + len(w) + 35].strip()
             findings.append({
                 "file": s["rel"], "line": ln, "col": col + 1, "word": w,
                 "suggestion": match_case(w, alts[0]), "alternatives": [match_case(w, a) for a in alts],
                 "confidence": conf, "where": k, "context": snippet, "offset": off,
+                "_english": sum(1 for x in re.findall(r"[A-Za-z]+", line_text) if x.lower() in ENGLISH_SMALL),
             })
+    # 3 or more "typos" on one line: a list of words in another language (janvier|fevrier|mars|...), not English
+    per_line = collections.Counter((f["file"], f["line"]) for f in findings)
+    # inside code, even 2 on one line ("heic docx", "tienda de ropa") is a list of names or another language
+    # ...unless the line is plainly English ("Shows the curent datasource when you asume it is ready")
+    findings = [f for f in findings if per_line[(f["file"], f["line"])] < (2 if f["where"] == "string" and f["_english"] < 2 else 3)]
+    for f in findings:
+        f.pop("_english", None)
     unknown = [{"word": w, "count": c, "files": sorted(unknown_files[w])[:3]}
                for w, c in unknown_counts.most_common()
                if not eng.suggest(w) or unknown_counts[w] >= 4]

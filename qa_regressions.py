@@ -1083,6 +1083,95 @@ def main():
         check("a typo at the start of a list item is still found (Recieve)", any("Recieve" in x for x in sp), str(sp))
         check("a typo at the start of a sentence is still found (Teh)", any("Teh" in x for x in sp), str(sp))
         check("a misspelled button label in quotes is still found (\"recieve\")", any(x.startswith("recieve") for x in sp), str(sp))
+
+        print("Case: sellbird (a FastAPI app with its own /static route, foreign-language text, safe SQL)")
+        sb = tmp / "sellbird"
+        (sb / "web" / "fonts").mkdir(parents=True)
+        (sb / "tests").mkdir()
+        (sb / "docs").mkdir()
+        (sb / "server.py").write_text(
+            "from fastapi import FastAPI\nimport auth\napp = FastAPI()\n"
+            "app.add_middleware(auth.DashboardGuard, store=None)\n\n"
+            "@app.get(\"/static/{path:path}\")\nasync def static_file(path: str):\n    return path\n\n"
+            "@app.post(\"/api/settings\")\nasync def save_settings(body: dict):\n    return body\n\n"
+            "def probe(domain):\n    return [f\"http://{domain}\", f\"http://www.{domain}\"]\n\n"
+            "LOOPBACK_PORT = 8766\nredirect_uri = f\"http://localhost:{LOOPBACK_PORT}\"\n", encoding="utf-8")
+        (sb / "web" / "index.html").write_text(
+            "<!doctype html><html><head><title>Sellbird</title><link rel=\"stylesheet\" href=\"/static/app.css\">"
+            "<script src=\"/static/app.js\"></script></head><body><main id=\"m\"></main></body></html>\n", encoding="utf-8")
+        (sb / "web" / "app.css").write_text("@font-face { font-family: G; src: url(/static/fonts/geist.woff2); }\nbody { font-family: G; }\n",
+                                            encoding="utf-8")
+        (sb / "web" / "fonts" / "geist.woff2").write_bytes(b"wOF2")
+        js = ["function escHtml(s) { return String(s).replace(/[&<>\"']/g, c => '&#' + c.charCodeAt(0) + ';'); }"]
+        for i in range(12):
+            js.append("function view%d(el, row) { el.innerHTML = '<p>' + escHtml(row.name) + ' ' + escHtml(row.city) + '</p>'; }" % i)
+        (sb / "web" / "app.js").write_text("\n".join(js) + "\n", encoding="utf-8")
+        (sb / "state.py").write_text(
+            "async def find_company(db, domain, external_id):\n"
+            "    for column, value in ((\"domain\", domain), (\"external_id\", external_id)):\n"
+            "        await db.execute(f\"SELECT id FROM companies WHERE {column} = ?\", (value,))\n\n"
+            "async def events(db, ids):\n    marks = \",\".join(\"?\" * len(ids))\n"
+            "    await db.execute(f\"SELECT * FROM events WHERE id IN ({marks})\", ids)\n\n"
+            "async def other(db):\n    marks = 1\n    return marks\n", encoding="utf-8")
+        (sb / "replies.py").write_text(
+            "import re\nLATER = re.compile(r\"pas avant (?:janvier|fevrier|mars|avril|mai|juin|juillet|aout|septembre|octobre)\")\n"
+            "STOP_ES = \"no queremos recibir mas correos, gracias\"\n"
+            "STOP_FR = \"merci de ne plus nous envoyer de messages pour le moment\"\n"
+            "TITLES = set(\"proprietaire gerant gerante associee gestionnaire\".split())\n"
+            "WORDS = \"panadería, clínica, farmacia, mayorista, contador\"\n", encoding="utf-8")
+        (sb / "tests" / "test_finder.py").write_text(
+            "async def test_guess(ef):\n    r = await ef.find_email(\"Jane\", \"Doe\", \"acme.com\", verify=False)\n    assert r\n\n"
+            "BAD = [\"https://user:pass@graph.microsoft.com/v1.0/me\", \"https://user:password@public.test/\"]\n"
+            "BUY = \"https://precleared.dev/buy?key=pc_live_secret123\"\n", encoding="utf-8")
+        (sb / "docs" / "leads.md").write_text(
+            "# Inbound leads\n\nSellbird treats an email as a form notification when:\n\n"
+            "- its sender is listed under the form senders setting (an address, or a domain), or\n"
+            "- its sending domain belongs to a form tool Sellbird knows.\n", encoding="utf-8")
+        got = scan(sb)
+        check("/static/app.js with a server route for /static/{path} is not a missing file",
+              not kinds("missing-file", "page-missing-file"), str(kinds("missing-file", "page-missing-file")))
+        check("find_email(..., verify=False) is the program's own option, not certificates switched off", not kinds("tls-off"), str(kinds("tls-off")))
+        check("user:pass@ / user:password@ / key=pc_live_secret123 in tests are not leaked secrets", not kinds("secret-in-url"), str(kinds("secret-in-url")))
+        sp = [k[3] for k in kinds("spelling")]
+        check("French and Spanish text (janvier, queremos, gerante, farmacia) is not English typos", not sp, str(sp))
+        sq = kinds("sec-sql-injection")
+        check("a column from a fixed list and \",\".join(\"?\" * n) are not SQL injection", not sq, str(sq))
+        check("a route behind add_middleware(auth.DashboardGuard) is not an open route", not kinds("api-open-route"), str(kinds("api-open-route")))
+        xs = kinds("sec-xss")
+        check("12 innerHTML lines that all use the file's own escHtml() become one line", len(xs) == 1, str(xs))
+        check("a list item ending in 'or' that the next item finishes is not an unfinished sentence", not kinds("ends-mid-thought"),
+              str(kinds("ends-mid-thought")))
+        check("f\"http://www.{domain}\" and a sign-in redirect_uri on localhost are not reported",
+              not kinds("insecure-scheme", "localhost-left"), str(kinds("insecure-scheme", "localhost-left")))
+
+        print("Case: the same shapes, but real problems")
+        sr = tmp / "sellbird-real"
+        (sr / "web").mkdir(parents=True)
+        (sr / "server.py").write_text(
+            "import requests\nfrom flask import Flask, request\napp = Flask(__name__)\n\n"
+            "@app.get(\"/static/<path:path>\")\ndef static_file(path):\n    return path\n\n"
+            "def fetch(u):\n    return requests.get(u, verify=False)\n\n"
+            "DB = \"postgres://admin:Zq81kLm2pW@db.acme.io/prod\"\nAPI = \"http://localhost:3000/api\"\n\n"
+            "def lookup(db):\n    column = request.args[\"col\"]\n"
+            "    return db.execute(f\"SELECT id FROM companies WHERE {column} = ?\", (1,))\n\n"
+            "def update(db, user_cols):\n    return db.execute(\"UPDATE t SET \" + \", \".join(user_cols) + \" WHERE id = 1\")\n", encoding="utf-8")
+        (sr / "web" / "index.html").write_text(
+            "<!doctype html><html><head><title>Real</title><script src=\"/static/gone.js\"></script></head><body></body></html>\n",
+            encoding="utf-8")
+        (sr / "web" / "notes.md").write_text("# Notes\n\nPlease recieve the parcel before noon and sign the form.\n\n"
+                                            "This paragraph was cut off in the middle of the sentence and\n", encoding="utf-8")
+        got = scan(sr)
+        check("/static/gone.js is still missing when no folder holds it", any("gone.js" in (e.get("what") or "") for e in got
+                                                                             if e.get("kind") in ("missing-file", "page-missing-file")), str(kinds("missing-file", "page-missing-file")))
+        check("requests.get(u, verify=False) is still found", ("tls-off", "server.py", 10) in [k[:3] for k in kinds("tls-off")], str(kinds("tls-off")))
+        check("a real password in an address is still found", [k for k in kinds("secret-in-url") if k[1] == "server.py"], str(kinds("secret-in-url")))
+        check("a localhost API address is still found", [k for k in kinds("localhost-left") if k[1] == "server.py"], str(kinds("localhost-left")))
+        sq = [k[2] for k in kinds("sec-sql-injection")]
+        check("a column name taken from the request is still reported", 17 in sq, str(sq))
+        check("\", \".join(user_cols) put into SQL is still reported", 20 in sq, str(sq))
+        sp = [k[3] for k in kinds("spelling")]
+        check("an English typo (recieve) is still found", any(x.startswith("recieve") for x in sp), str(sp))
+        check("a sentence that really stops on 'and' is still found", kinds("ends-mid-thought"), str(kinds("ends-mid-thought")))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("\nREGRESSION TEST: %d passed, %d failed" % (len(OK), len(BAD)))

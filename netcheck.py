@@ -70,6 +70,37 @@ TLS_OFF = [
     (r"CURLOPT_SSL_VERIFYPEER['\"]?\s*,?\s*(?:false|0)\b", "PHP cURL peer verification off"),
 ]
 LOCAL_OK = re.compile(r"(^|/)(tests?|spec|specs|__tests__|mocks?|fixtures?|docs?|examples?|samples?|e2e|cypress)(/|$)|\.(test|spec|stories)\.|\.md$|\.dev\.|\.local\.|\.example$|\.sample$|docker-compose|README|vite\.config|webpack\.config|setupProxy|\.env|(^|/)(dev-?ui|dev-?tools?)(/|$)|(^|/)scripts?/[^/]*(start|serve|dev|run)[^/]*\.[cm]?[jt]s$", re.I)
+# a value that only names the idea of a password ("user:pass@", "password") - documentation and tests, not a leak
+FAKE_VALUE = re.compile(r"^(?:pass(?:word)?|passwd|pwd|pw|secret|hunter2|foo|bar|baz|x+|\*+)$", re.I)
+TEST_PATH = re.compile(r"(^|/)(tests?|spec|specs|__tests__|mocks?|fixtures?)(/|$)|(^|/)test_[^/]*\.py$|_test\.py$|\.(test|spec)\.", re.I)
+FAKE_IN_TEST = re.compile(r"secret|fake|mock|dummy|stub", re.I)
+# verify=False switches certificates off only when it goes to an HTTP client; find_email(..., verify=False) is the
+# program's own option (here: "do not check the mailbox"), and def f(verify=False) is just a default
+HTTP_CALL = re.compile(r"(?:^|\.)(?:requests|httpx|aiohttp|urllib3|session|client|http|get|post|put|patch|delete|head|options|request|"
+                       r"stream|send|urlopen|Client|AsyncClient|Session|ClientSession|TCPConnector|PoolManager|Request|AsyncHTTPTransport|HTTPTransport)$|"
+                       r"(?:^|\.)(?:requests|httpx|aiohttp|urllib3)\.", re.I)
+
+
+def enclosing_call(text, pos):
+    """Name of the call whose ( is still open at pos:  self.http.get(url, verify=False) -> 'self.http.get'."""
+    depth = 0
+    i = pos - 1
+    while i >= 0 and pos - i < 4000:
+        c = text[i]
+        if c in ")]}":
+            depth += 1
+        elif c in "([{":
+            if depth == 0:
+                if c != "(":
+                    return ""
+                m = re.search(r"((?:def\s+)?[A-Za-z_][\w.]*)\s*$", text[max(0, i - 200):i])
+                return m.group(1) if m else ""
+            depth -= 1
+        i -= 1
+    return ""
+
+
+LOOPBACK_OK = re.compile(r"redirect_?uri|loopback|callback|oauth", re.I)
 HTTP_PY = re.compile(r"^(?:requests|httpx)\.(get|post|put|patch|delete|head|options|request)$")
 
 
@@ -262,17 +293,22 @@ def generic(rel, text, fs, conns, is_html):
     code = insights.code_only(text) if not is_html else text
     for rx, label in TLS_OFF:
         for m in re.finditer(rx, text):
+            if label == "Python `verify=False`":
+                call = enclosing_call(text, m.start())
+                if call.startswith("def ") or not HTTP_CALL.search(call):
+                    continue
             fs.append(finding("critical", "tls-off", rel, insights.line_of(text, m.start()), "certificate checking is switched off (%s)" % label,
                               "anyone on the network path can read or change the traffic, and your program cannot tell it is talking to an impostor",
                               "remove it and fix the real certificate problem instead", {}))
+    in_test = bool(TEST_PATH.search(rel))
     for m in CRED_URL.finditer(text):
-        if PLACEHOLDER.search(m.group(1)):
+        if PLACEHOLDER.search(m.group(1)) or FAKE_VALUE.match(m.group(1)) or in_test and FAKE_IN_TEST.search(m.group(1)):
             continue
         fs.append(finding("critical", "secret-in-url", rel, insights.line_of(text, m.start()), "a password is written inside an address (%s)" % re.sub(r":[^/\s@:]{3,}@", ":" + mask(m.group(1)) + "@", m.group(0))[:80],
                           "addresses end up in logs, browser history and Git history - this password must be treated as leaked", "rotate (change) the password, then read it from an environment variable", {}))
     for m in SECRET_Q.finditer(text):
         v = m.group(2)
-        if PLACEHOLDER.search(v) or re.match(r"^[A-Za-z_.]+$", v) and not re.search(r"\d", v):
+        if PLACEHOLDER.search(v) or re.match(r"^[A-Za-z_.]+$", v) and not re.search(r"\d", v) or in_test and FAKE_IN_TEST.search(v):
             continue
         public = v.startswith("AIza")
         fs.append(finding("warning" if public else "critical", "secret-in-url", rel, insights.line_of(text, m.start()),
@@ -289,8 +325,8 @@ def generic(rel, text, fs, conns, is_html):
                           "if that address is hacked or changes, your build runs the attacker's commands", "download a pinned version and verify its checksum (sha256) before running", {}))
     for m in URL_RX.finditer(text):
         u = m.group(0).rstrip(".:!?)'\"")
-        if TEMPLATED.search(text[m.start(): m.end() + 2]) or "$" in u:
-            continue
+        if TEMPLATED.search(text[m.start(): m.end() + 2]) or "$" in u or text[m.end():m.end() + 1] == "{":
+            continue                        # f"http://www.{domain}": the address is filled in at run time
         host = host_of(u)
         if not host:
             continue
@@ -301,7 +337,11 @@ def generic(rel, text, fs, conns, is_html):
             fs.append(finding("warning", "bare-ip", rel, line, "address uses a bare IP number: %s" % u[:70],
                               "only works on your own network" if private else "breaks if the server ever moves, and a bare IP cannot have a normal https certificate",
                               "use a domain name (and https)", {"url": u}))
-        elif host in ("localhost", "127.0.0.1", "0.0.0.0") and not local_ok and not is_html and code[m.start():m.end()].strip():
+        elif host in ("localhost", "127.0.0.1", "0.0.0.0") and not local_ok and not is_html and code[m.start():m.end()].strip() \
+                and not LOOPBACK_OK.search(text[text.rfind("\n", 0, m.start()) + 1:m.end() + 80].split("\n")[0]) \
+                and not (rel.endswith(".py") and text.count('"""', 0, m.start()) % 2):
+            # (an address written only in a comment - "open http://localhost:5173 while npm start runs" - connects to nothing;
+            #  a sign-in "redirect_uri" on localhost is how desktop apps receive the login answer - RFC 8252)
             # (an address written only in a comment - "open http://localhost:5173 while npm start runs" - connects to nothing)
             fs.append(finding("warning", "localhost-left", rel, line, "address points at your own computer: %s" % u[:70],
                               "works on your machine only - for real visitors it fails or (worse) calls their own computer", "read the address from configuration (a base URL setting)", {"url": u}))
